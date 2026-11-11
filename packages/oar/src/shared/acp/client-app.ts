@@ -1,3 +1,4 @@
+// BYOK change: Modified from OAR bc1b2ac so no permission request gets a permissive fallback (Apache-2.0).
 /* oxlint-disable typescript/promise-function-async -- SDK handlers deliberately return terminal promises directly. */
 import {
   client as createClient,
@@ -34,24 +35,19 @@ export interface AcpClientHooks {
   readonly answered: (id: string, reply: unknown) => void;
   readonly extension: (method: string, params: JsonRecord, receivedAt?: number, afterOpen?: boolean) => void;
   readonly extensionNotifications: readonly string[];
+  /** BYOK change: the caller's answer to a permission request. Absent, `cancelPermission` answers. */
+  readonly permission?: (request: RequestPermissionRequest) => RequestPermissionResponse;
 }
 
-/** Never save a rejection for the user. An ambiguous ID could also select a grant. */
-export function answerPermission(request: RequestPermissionRequest, policy: SessionOptions["nativePermissions"]): RequestPermissionResponse {
-  if (policy === "inherit") {
-    const reject = request.options.find(option => option.kind === "reject_once");
-    if (reject === undefined || reject.optionId.trim() === ""
-      || request.options.some(option => option !== reject && option.optionId === reject.optionId)) {
-      return { outcome: { outcome: "cancelled" } };
-    }
-    return { outcome: { outcome: "selected", optionId: reject.optionId } };
-  }
-  // The default remains the broadest allow on offer, else cancel.
-  const selected = request.options.find((option) => option.kind === "allow_always")
-    ?? request.options.find((option) => option.kind === "allow_once");
-  return selected === undefined
-    ? { outcome: { outcome: "cancelled" } }
-    : { outcome: { outcome: "selected", optionId: selected.optionId } };
+/**
+ * BYOK change: no permission request gets a permissive fallback. The runtime
+ * already runs in its own approve-all mode; a request that still reaches the
+ * client comes from the user's own rules or hooks, and no human is here to
+ * answer it, so it is cancelled unless the caller answers it. The request and
+ * the answer stay recorded.
+ */
+export function cancelPermission(_request: RequestPermissionRequest): RequestPermissionResponse {
+  return { outcome: { outcome: "cancelled" } };
 }
 
 let anonymousRequestCounter = 0;
@@ -124,8 +120,7 @@ export function createRoutedAcpClientApp(routing: {
     }
   };
   let app = createClient({ name: "oar" })
-    .onRequest(methods.client.session.requestPermission, observed(methods.client.session.requestPermission,
-      (request: RequestPermissionRequest, _terminal, hooks) => answerPermission(request, hooks.nativePermissions)))
+    .onRequest(methods.client.session.requestPermission, observed(methods.client.session.requestPermission, (params: RequestPermissionRequest, _terminal, hooks) => (hooks.permission ?? cancelPermission)(params)))
     .onRequest(methods.client.terminal.create, observed(methods.client.terminal.create, (params: CreateTerminalRequest, terminal) => terminal.create(params)))
     .onRequest(methods.client.terminal.output, observed(methods.client.terminal.output, (params: TerminalOutputRequest, terminal) => terminal.output(params)))
     .onRequest(methods.client.terminal.waitForExit, observed(methods.client.terminal.waitForExit, (params: WaitForTerminalExitRequest, terminal) => terminal.waitForExit(params)))
