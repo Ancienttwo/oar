@@ -1,3 +1,4 @@
+// BYOK change: Modified from OAR 6a14c78 so a root tool use that reuses a remembered id resets its attribution entry (Apache-2.0).
 import type { FrameBody, ResponseBody } from "../../contracts/session.js";
 import { asRecord, type JsonRecord } from "../json.js";
 import { streamJsonDuplicateInput, streamJsonInitialized, streamJsonInputLifecycle } from "./input-lifecycle.js";
@@ -36,15 +37,15 @@ function rememberToolUses<S extends StreamJsonProjectionState>(state: S, message
   // A root agent's tool_use needs no entry: `attributionOf` reads a missing id
   // as the root path []. Remembering every root id copied an ever-growing Map
   // on each tool_use of a long session (#208); only sub-agent calls are kept.
-  if (agentPath.length === 0) {
-    return state;
-  }
+  // BYOK change: a root tool use that reuses a remembered id resets that entry
+  // to the root path [], so its agents are not attributed to the old ancestors.
+  const root = agentPath.length === 0;
   // A tool_use reported again from the same agent (the partial block start,
   // then the complete assistant message) keeps the state object as it is.
   const ids = (partial === null ? contentBlocks(message) : [partial])
     .filter((block) => block.type === "tool_use" && typeof block.id === "string")
     .map((block) => String(block.id))
-    .filter((id) => !samePath(state.agents.get(id), agentPath));
+    .filter((id) => root ? (state.agents.get(id)?.length ?? 0) > 0 : !samePath(state.agents.get(id), agentPath));
   if (ids.length === 0) {
     return state;
   }
