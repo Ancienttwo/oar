@@ -1,3 +1,4 @@
+// BYOK change: Modified from OAR bc1b2ac so retainedBytes says text and reasoning have their own limit (Apache-2.0).
 /*
  * Session open options and attachable MCP servers. See `UnsupportedOptionError` and `Runtime.refusedSessionOptions` for refusals.
  */
@@ -52,9 +53,11 @@ export interface SessionOptions {
   /**
    * Bound what this process retains for records(), the query folds and cursor
    * replay. Past this many bytes, the oldest frames lose `native` and tool
-   * input and output, and are marked `elided`. Records, `seq`, event kinds,
-   * usage and text remain. Live observers still receive every record complete,
-   * so a host wanting the full history persists it. Omitted: retain everything.
+   * input and output, and are marked `elided`. BYOK change: text and reasoning
+   * text have their own 16 MiB limit, past which the oldest frames lose them the
+   * same way; the newest frame is always whole. Records, `seq`, event kinds and
+   * usage remain. Live observers still receive every record complete, so a host
+   * wanting the full history persists it. Omitted: retain everything.
    */
   readonly retainedBytes?: number;
   /** Open an ephemeral session not materialized to the runtime's persisted store or UI session list (Codex `>= 0.169.0` `thread/start` and `thread/fork`, confirmed on readback; refused with `resume` without `fork`, with `name` or `goals: true` on Codex, and by unsupported runtimes). Not recorded. */
