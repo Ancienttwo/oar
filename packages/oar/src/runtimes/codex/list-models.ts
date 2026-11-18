@@ -1,5 +1,7 @@
-import { withQueryDeadline } from "../../shared/executable/query.js";
-import type { ModelEntry, ModelLister } from "../../contracts/list-models.js";
+// BYOK change: Modified from OAR 609f347 for caller-owned reader processes and explicit environments (Apache-2.0).
+import type { OwnedReaderOptions } from "../../contracts/list-models.js";
+import type { AvailableInstallation } from "../../contracts/installation.js";
+import type { ModelEntry, ListModelsResult } from "../../contracts/list-models.js";
 import { effortLevelsOf } from "../../shared/effort-levels.js";
 import { asRecord, asRecordList } from "../../shared/json.js";
 import { listingCwd } from "../../shared/listing-cwd.js";
@@ -87,7 +89,7 @@ export function codexDefaultEffort(models: readonly ModelEntry[], configured: st
   });
 }
 
-export const codexListModels: ModelLister = async (installation, options = {}) => {
+export async function codexListModels(installation: AvailableInstallation, options: OwnedReaderOptions): Promise<ListModelsResult> {
   if (installation.via !== "executable") {
     return { kind: "unsupported", reason: "codex model listing requires the codex executable" };
   }
@@ -95,36 +97,40 @@ export const codexListModels: ModelLister = async (installation, options = {}) =
   // resolves a relative CODEX_HOME); the project is the `config/read` cwd, as
   // it is the thread's cwd in a session.
   const cwd = listingCwd(options);
+  const client = startAppServerClient(options.spawn, installation.command, options.env, {}, undefined, { redact: options.redact });
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const deadline = { timedOut: false };
+  const timer = setTimeout(() => { deadline.timedOut = true; client.kill(); }, timeoutMs);
   try {
-    return await withQueryDeadline("Codex model listing", timeoutMs, async (_signal, own) => {
-      const client = own(startAppServerClient(installation.command, options.env, {}, undefined, { shutdown: "stdin" }));
-      await client.spawned;
-      client.handle({ onNotification: () => {}, onServerRequest: () => {} });
-      await client.request("initialize", { clientInfo: { name: "oar-models", version: "0" }, capabilities: { experimentalApi: true } });
-      client.notify("initialized", {});
-      const models: ModelEntry[] = [];
-      const cursors = new Set<string>();
-      let cursor: string | null = null;
-      do {
-        const page = await client.request("model/list", cursor === null ? {} : { cursor });
-        if (!Array.isArray(page.data)) { throw new TypeError("codex model/list returned no data array"); }
-        models.push(...projectCodexModels(page));
-        cursor = text(page.nextCursor) ?? null;
-        if (cursor !== null && cursors.has(cursor)) { throw new Error("codex model/list repeated a pagination cursor"); }
-        if (cursor !== null) { cursors.add(cursor); }
-      } while (cursor !== null);
-      const effective = await client.request("config/read", { cwd, includeLayers: false });
-      const config = asRecord(effective.config);
-      return {
-        kind: "ok",
-        models: codexDefaultEffort(
-          codexDefaultModel(models, text(config?.model)),
-          text(config?.model_reasoning_effort),
-        ),
-      };
-    });
+    await client.spawned;
+    client.handle({ onNotification: () => {}, onServerRequest: () => {} });
+    await client.request("initialize", { clientInfo: { name: "oar-models", version: "0" }, capabilities: { experimentalApi: true } });
+    client.notify("initialized", {});
+    const models: ModelEntry[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page = await client.request("model/list", cursor === null ? {} : { cursor });
+      if (!Array.isArray(page.data)) { throw new TypeError("codex model/list returned no data array"); }
+      models.push(...projectCodexModels(page));
+      cursor = text(page.nextCursor) ?? null;
+      if (cursor !== null && cursors.has(cursor)) { throw new Error("codex model/list repeated a pagination cursor"); }
+      if (cursor !== null) { cursors.add(cursor); }
+    } while (cursor !== null);
+    const effective = await client.request("config/read", { cwd, includeLayers: false });
+    const config = asRecord(effective.config);
+    return {
+      kind: "ok",
+      models: codexDefaultEffort(
+        codexDefaultModel(models, text(config?.model)),
+        text(config?.model_reasoning_effort),
+      ),
+    };
   } catch (error) {
-    throw new Error(error instanceof DOMException && error.name === "TimeoutError" ? `Failed to list Codex models: timed out after ${String(timeoutMs)} ms` : "Failed to list Codex models", { cause: error });
+    throw new Error(deadline.timedOut ? `Failed to list Codex models: timed out after ${String(timeoutMs)} ms` : "Failed to list Codex models", { cause: error });
+  } finally {
+    clearTimeout(timer);
+    client.kill();
+    await client.exited;
   }
-};
+}
