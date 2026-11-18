@@ -1,8 +1,8 @@
+// BYOK change: Modified from OAR 609f347 for caller-owned reader processes and explicit environments (Apache-2.0).
 import type { ExecutableInstallation, VersionUnsupportedInstallation } from "../../contracts/installation.js";
-import { runExecutable } from "../../shared/executable/index.js";
-import { assertRan } from "../../shared/executable/diagnostics.js";
+import type { OwnedReaderOptions } from "../../contracts/list-models.js";
 import { remainingMs } from "../../shared/deadline.js";
-import { versionAtLeast } from "../../shared/update.js";
+import { compareSemver } from "../dsh/version.js";
 
 /** The first stable standalone CLI with the native ACP interface OAR drives. */
 export const ANTIGRAVITY_MINIMUM_VERSION = "1.5.0";
@@ -15,7 +15,7 @@ export function readAntigravityVersion(stdout: string): string | undefined {
 type VersionRefusal = Omit<VersionUnsupportedInstallation, "via" | "command">;
 
 function isAcceptedVersion(version: string | undefined): version is string {
-  return version !== undefined && /^\d+\.\d+\.\d+$/u.test(version) && versionAtLeast(version, ANTIGRAVITY_MINIMUM_VERSION);
+  return version !== undefined && /^\d+\.\d+\.\d+$/u.test(version) && (compareSemver(version, ANTIGRAVITY_MINIMUM_VERSION) ?? -1) >= 0;
 }
 
 function refusal(version: string | undefined): VersionRefusal {
@@ -31,13 +31,12 @@ export function antigravityVersionRefusal(version: string | undefined): VersionR
 }
 
 /** Direct readers must not assume installation() already checked the caller's executable. */
-export async function antigravityVersionPreflight(installation: ExecutableInstallation, env: NodeJS.ProcessEnv,
-  options: { readonly timeoutMs: number; readonly signal?: AbortSignal }): Promise<VersionRefusal | { readonly kind: "ready"; readonly version: string; readonly timeoutMs: number }> {
+export async function antigravityVersionPreflight(installation: ExecutableInstallation, options: OwnedReaderOptions): Promise<VersionRefusal | { readonly kind: "ready"; readonly version: string; readonly timeoutMs: number }> {
   const deadline = Date.now() + options.timeoutMs;
   let { version } = installation;
   if (version === undefined) {
-    const result = await runExecutable(installation.command, ["--version"], { env, ...options });
-    assertRan(result, "Cannot read the Antigravity CLI version");
+    const result = await options.run(installation.command, ["--version"], options);
+    if (result.exitCode === null) { throw new Error("Cannot read the Antigravity CLI version"); }
     version = result.ok ? readAntigravityVersion(result.stdout) : undefined;
   }
   if (!isAcceptedVersion(version)) { return refusal(version); }
