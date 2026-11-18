@@ -1,6 +1,6 @@
-/* oxlint-disable import/max-dependencies -- Model discovery combines native controls, projections and the shared query deadline. */
-import { withQueryDeadline, type OwnQueryProcess } from "../../shared/executable/query.js";
-import { antigravityEnvironment } from "./environment.js";
+// BYOK change: Modified from OAR 609f347 for caller-owned reader processes and explicit environments (Apache-2.0).
+import type { OwnedReaderOptions } from "../../contracts/list-models.js";
+import type { AvailableInstallation } from "../../contracts/installation.js";
 /* oxlint-disable typescript/promise-function-async -- Deadline callbacks deliberately return the SDK's native promises. */
 import {
   client as createClient,
@@ -8,7 +8,8 @@ import {
   PROTOCOL_VERSION,
   RequestError,
 } from "@agentclientprotocol/sdk";
-import type { ModelEntry, ModelLister } from "../../contracts/list-models.js";
+import type { ModelEntry, ListModelsResult } from "../../contracts/list-models.js";
+import { withQueryDeadline, type OwnQueryProcess } from "../../shared/executable/query.js";
 import { startAcpProcess, withAcpDeadline } from "../../shared/acp/process.js";
 import { hasAcpCapability } from "../../shared/acp/profile.js";
 import { asRecord, type JsonRecord } from "../../shared/json.js";
@@ -21,9 +22,9 @@ import { projectAntigravityModels, readAntigravityModelMenus } from "./model-men
 export { projectAntigravityModels } from "./model-menus.js";
 
 // oxlint-disable-next-line eslint/max-params -- The listing's process, deadline and opened-session report travel together.
-async function readNewSession(command: string, cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv, own: OwnQueryProcess,
+async function readNewSession(command: string, cwd: string, timeoutMs: number, options: OwnedReaderOptions, own: OwnQueryProcess,
   opened: (sessionId: string) => void): Promise<ModelEntry[] | undefined> {
-  const runtime = own(startAcpProcess(command, antigravityAcpArgs(env), createClient({ name: "oar" }), { cwd, env }));
+  const runtime = own(startAcpProcess(options.spawn, command, antigravityAcpArgs(options.env), createClient({ name: "oar" }), { cwd, env: options.env, redact: options.redact }));
   const initialize = methods.agent.initialize;
   const initialized = asRecord(await withAcpDeadline(
     runtime,
@@ -67,20 +68,19 @@ async function readNewSession(command: string, cwd: string, timeoutMs: number, e
   }
 }
 
-export const antigravityListModels: ModelLister = async (installation, options = {}) => {
+export async function antigravityListModels(installation: AvailableInstallation, options: OwnedReaderOptions): Promise<ListModelsResult> {
   if (installation.via !== "executable") {
     return { kind: "unsupported", reason: "antigravity model listing requires the agy CLI executable" };
   }
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  const timeoutMs = options.timeoutMs;
   const deadline = Date.now() + timeoutMs;
-  const env = antigravityEnvironment(options.env);
   const opened: { conversation?: { readonly id: string; readonly version: string }; signal?: AbortSignal } = {};
   try {
-    return await withQueryDeadline("Antigravity model listing", timeoutMs, async (signal, own) => {
+    return await withQueryDeadline<ListModelsResult>("Antigravity model listing", timeoutMs, async (signal, own) => {
       opened.signal = signal;
-      const version = await antigravityVersionPreflight(installation, env, { timeoutMs, signal });
+      const version = await antigravityVersionPreflight(installation, { ...options, signal });
       if (version.kind === "unsupported") { return version; }
-      const models = await readNewSession(installation.command, listingCwd(options), version.timeoutMs, env, own,
+      const models = await readNewSession(installation.command, listingCwd(options), version.timeoutMs, options, own,
         (id) => { opened.conversation = { id, version: version.version }; });
       if (models === undefined) {
         return { kind: "unsupported", reason: "this agy CLI build returns no model config option on session/new" };
@@ -96,7 +96,7 @@ export const antigravityListModels: ModelLister = async (installation, options =
     // session/close leaves the conversation saved. A live signal means the ACP tree finished
     // stopping within budget; after the deadline it may still be exiting, so the conversation stays.
     if (opened.conversation !== undefined && opened.signal?.aborted === false) {
-      await cleanOpenedConversation(installation.command, opened.conversation, env, deadline);
+      await cleanOpenedConversation(installation.command, opened.conversation, options.env, deadline);
     }
   }
-};
+}
