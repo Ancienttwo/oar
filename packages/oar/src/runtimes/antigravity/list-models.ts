@@ -76,7 +76,7 @@ export async function antigravityListModels(installation: AvailableInstallation,
   const deadline = Date.now() + timeoutMs;
   const opened: { conversation?: { readonly id: string; readonly version: string }; signal?: AbortSignal } = {};
   try {
-    return await withQueryDeadline<ListModelsResult>("Antigravity model listing", timeoutMs, async (signal, own) => {
+    return await withQueryDeadline<ListModelsResult>("Antigravity model listing", options.timeoutMs, async (signal, own) => {
       opened.signal = signal;
       const version = await antigravityVersionPreflight(installation, { ...options, signal });
       if (version.kind === "unsupported") { return version; }
@@ -86,7 +86,7 @@ export async function antigravityListModels(installation: AvailableInstallation,
         return { kind: "unsupported", reason: "this agy CLI build returns no model config option on session/new" };
       }
       return { kind: "ok", models };
-    });
+    }, undefined, options.signal);
   } catch (error) {
     if (error instanceof RequestError && (error.code === -32_000 || /auth(?:entication)?|log(?:ged)? ?in/iu.test(error.message))) {
       return { kind: "unauthenticated", detail: error.message };
