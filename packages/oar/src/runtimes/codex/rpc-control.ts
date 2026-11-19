@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { UnsupportedOptionError } from "../../contracts/errors.js";
 import { SessionNotFoundError } from "../../contracts/session-not-found-error.js";
 import { SessionUnavailableError, type SessionUnavailableReason } from "../../contracts/session-unavailable-error.js";
-import { carriesRefusal, emptyInputRefusal } from "../../shared/control-input.js";
+import { emptyInputRefusal } from "../../shared/control-input.js";
 import type {
   ControlResult,
   RequestBody,
@@ -14,7 +14,7 @@ import { asRecord, type JsonRecord } from "../../shared/json.js";
 import type { SessionKernel } from "../../shared/session-kernel.js";
 import type { AppServerClient } from "./app-server-client.js";
 import type { CodexOpenMethod } from "./open.js";
-import { codexEphemeralOpenRefusal, codexForkThroughRefusal, codexOpenFailure } from "./refusal.js";
+import { codexOpenFailure } from "./refusal.js";
 
 export interface RpcControlPlan {
   readonly body: RequestBody;
@@ -43,12 +43,12 @@ export interface RpcControlPlan {
  */
 export async function rpcControl(
   kernel: SessionKernel,
-  client: Pick<AppServerClient, "request">,
+  client: AppServerClient,
   plan: RpcControlPlan,
 ): Promise<ControlResult> {
-  const blocked = kernel.unreachable() ?? carriesRefusal(plan.body, kernel.records(), kernel.sessionId, []);
+  const blocked = kernel.unreachable();
   const request = kernel.request("toRuntime", plan.body);
-  const refused = blocked ?? kernel.unreachable() ?? emptyInputRefusal(plan.body) ?? plan.gate(request);
+  const refused = blocked ?? emptyInputRefusal(plan.body) ?? plan.gate(request);
   if (refused !== null) {
     return { request, response: kernel.respond(request.id, refused) };
   }
@@ -64,8 +64,7 @@ export async function rpcControl(
   // the RPC: a late native reply remains a frame, never a second response.
   const send = async (): Promise<void> => {
     const late = plan.prepare === undefined ? null : await plan.prepare();
-    const afterPrepare = late ?? kernel.unreachable();
-    if (afterPrepare !== null) { record(afterPrepare); return; }
+    if (late !== null) { record(late); return; }
     plan.onPending?.(() => { record({ kind: "accepted" }); });
     try {
       await client.request(plan.method, plan.params(), (outcome) => {
@@ -122,19 +121,14 @@ function resumeError(method: string, resumeId: string | undefined, cause: JsonRe
 /**
  * The open RPCs, with their failure named after the method (a refused resume
  * must say `thread/resume`: "no rollout found for thread id …" alone does
- * not). A fork's source (`resumeId`) is read with the resume's words, and a
- * fork through a turn on a codex without `lastTurnId` is refused unsent. The session opener owns process cleanup on every failure.
+ * not). The session opener owns process cleanup on every failure.
  */
 export async function openThread(
   method: CodexOpenMethod,
   send: () => Promise<JsonRecord>,
-  context: { readonly version: string | null; readonly serviceTier?: string | undefined; readonly resumeId?: string | undefined; readonly through?: string | undefined; readonly ephemeral?: boolean | undefined },
+  context: { readonly version: string | null; readonly serviceTier?: string | undefined; readonly resumeId?: string | undefined },
 ): Promise<JsonRecord> {
   const { serviceTier, resumeId } = context;
-  const outdatedFork = method === "thread/fork" ? codexForkThroughRefusal(context.version, context.through) : null;
-  if (outdatedFork !== null) { throw outdatedFork; }
-  const outdatedEphemeral = codexEphemeralOpenRefusal(context.version, context.ephemeral, method);
-  if (outdatedEphemeral !== null) { throw outdatedEphemeral; }
   try {
     return await send();
   } catch (error) {
