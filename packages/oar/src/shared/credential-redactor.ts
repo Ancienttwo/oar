@@ -25,8 +25,15 @@ function isCredentialEnvName(upper: string): boolean {
     || CREDENTIAL_PREFIXES.some((prefix) => upper.startsWith(prefix) && upper.length > prefix.length);
 }
 
-/** Parse newline-separated `Name: Value` header lists (such as `ANTHROPIC_CUSTOM_HEADERS`). */
-function addCustomHeaders(raw: string | null | undefined, add: (value: string | null | undefined) => void): void {
+/**
+ * Parse newline-separated `Name: Value` header lists (such as `ANTHROPIC_CUSTOM_HEADERS`).
+ * BYOK change: `addToken` registers the bare token of an authorization header.
+ */
+function addCustomHeaders(
+  raw: string | null | undefined,
+  add: (value: string | null | undefined) => void,
+  addToken: (value: string | null | undefined) => void = add,
+): void {
   if (typeof raw !== "string") { return; }
   add(raw);
   for (const line of raw.split(/\r?\n/u)) {
@@ -38,7 +45,7 @@ function addCustomHeaders(raw: string | null | undefined, add: (value: string | 
         const headerName = trimmed.slice(0, separator).trim().toUpperCase();
         const headerValue = trimmed.slice(separator + 1).trim();
         add(headerValue);
-        if (AUTH_HEADERS.has(headerName)) { add(authSchemeToken(headerValue)); }
+        if (AUTH_HEADERS.has(headerName)) { addToken(authSchemeToken(headerValue)); }
       }
     }
   }
@@ -113,10 +120,15 @@ export function sessionCredentialRedactor(options: Partial<SessionOptions>): Cre
     return true;
   };
   const remember = (value: string | null | undefined): void => { if (credentialValue(value)) { register(value); } };
+  // BYOK change: the bare token of an authorization header is a credential by position. An RFC 6750 token may begin
+  // with `/`, so the path rule does not apply; the minimum length still does.
+  const authorizationToken = (value: string | null | undefined): void => {
+    if (typeof value === "string" && value.length >= CREDENTIAL_MIN_LENGTH) { register(value); }
+  };
   const env = (entries: SessionOptions["env"]): void => {
     for (const [name, value] of Object.entries(entries ?? {})) {
       const upper = name.toUpperCase();
-      if (CUSTOM_HEADER_NAMES.has(upper)) { addCustomHeaders(value, remember); }
+      if (CUSTOM_HEADER_NAMES.has(upper)) { addCustomHeaders(value, remember, authorizationToken); }
       else if (isCredentialEnvName(upper)) { remember(value); }
       for (const credential of urlCredentials(value)) { register(credential); }
     }
@@ -136,11 +148,7 @@ export function sessionCredentialRedactor(options: Partial<SessionOptions>): Cre
       const authorization = AUTH_HEADERS.has(upper);
       if (authorization || CREDENTIAL_WORDS.has(upper.split("-").at(-1) ?? "")) { remember(value); }
       shaped(value);
-      if (authorization) {
-        const token = authSchemeToken(value);
-        remember(token);
-        shaped(token);
-      }
+      if (authorization) { authorizationToken(authSchemeToken(value)); }
     }
   }
   const byLength = (values: Iterable<string>): readonly string[] => [...values].toSorted((left, right) => right.length - left.length);
