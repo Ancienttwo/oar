@@ -1290,6 +1290,15 @@ test("ANTHROPIC_CUSTOM_HEADERS parses multi-line headers and auth tokens in both
   }
 });
 
+test.each(["ANTHROPIC_CUSTOM_HEADERS", "MCP header"])("an authorization token that begins with / is a credential in %s, raw and JSON-escaped", (where) => {
+  const token = "/abcdefghijklmnop";
+  const escape = (value: string) => JSON.stringify(value).slice(1, -1);
+  const { redact } = sessionCredentialRedactor(where === "MCP header"
+    ? { mcpServers: [{ name: "remote", type: "http" as const, url: "http://localhost", headers: { Authorization: `Bearer ${token}` } }] }
+    : { env: { ANTHROPIC_CUSTOM_HEADERS: `Authorization: Bearer ${token}` } });
+  for (const form of [token, escape(token), escape(escape(token))]) { expect(redact(`seen ${form} end`)).toBe("seen [redacted] end"); }
+});
+
 test("every secret: true runtime credentials.env entry except public access IDs is redacted by sessionCredentialRedactor", () => {
   const publicIds = new Set(["AWS_ACCESS_KEY_ID"]);
   const runtimes = [...defaultRuntimes.list(), createCursorRuntime({ execution: "subprocess", sdkModule: "@cursor/sdk" })];
