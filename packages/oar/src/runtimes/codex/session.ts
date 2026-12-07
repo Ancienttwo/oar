@@ -36,6 +36,7 @@ import { foldCodexNotification, initialCodexProjection, type CodexProjectionStat
 import { prepareCodexOpenParams } from "./open-config.js";
 import { missingDirectoryError, nameThread, openThread, rpcControl, updateThreadEffort, type RpcControlPlan } from "./rpc-control.js";
 import { codexControlRefusal, codexVersion } from "./refusal.js";
+import { createCodexRealtime, type CodexRealtimeSession } from "./realtime.js";
 
 /*
  * App-server v2: RPC replies answer controls; notifications carry facts.
@@ -134,6 +135,8 @@ interface CodexSessionState {
 // BYOK change: Codex implements steer even though the generic 0.18.0 adapter contract makes it optional.
 export interface CodexAdapterSession extends AdapterSession {
   steer(input: string, options?: InputOptions): Promise<ControlResult>;
+  // BYOK change: the raw adapter carries upstream's experimental realtime handle itself; upstream registers it on the sealed Session.
+  readonly realtime: CodexRealtimeSession;
 }
 
 // BYOK change: No production spawn implementation or convenience Session layer is imported here.
@@ -463,6 +466,7 @@ async function openCodexSession(
     projection: initialCodexProjection(threadId, openMethod),
   };
   const tasks = codexTaskControl(kernel, client, () => state.projection.subagents);
+  const realtime = createCodexRealtime(client, threadId, redactValue);
   const nativeBusy = (): boolean => state.active !== null || state.spontaneous;
   let compactOperation: ReturnType<typeof codexCompaction> | null = null;
   const compaction = manualCompaction(kernel, { busy: codexCompactionBusy(kernel, nativeBusy), busyReason: "Codex manual compaction requires an idle session without an active goal or queued input", create: () => { compactOperation = codexCompaction(client, threadId); return compactOperation; } });
@@ -578,6 +582,7 @@ async function openCodexSession(
     if (isRoot && method === "thread/settings/updated") {
       settingsWaiter?.({ params, visible: safeNative !== null && (asRecord(params.threadSettings) === null || asRecord(safeNative.threadSettings) !== null) });
     }
+    if (isRoot && method.startsWith("thread/realtime/")) { realtime.observe(method, params); }
     // Withheld notifications still drive transport correlation. Only root turn status drives a public fold.
     const rootTurn = isRoot && (method === "turn/started" || method === "turn/completed");
     if (withheld && !rootTurn) return;
@@ -694,6 +699,7 @@ async function openCodexSession(
     secretAnswers.clear();
     abortFallback.clear();
     turnProcesses.exited();
+    realtime.exited(reason);
     // The exit is an outcome only oar observes: it answers our dispose when
     // we caused it, and stands alone when the app-server died on its own.
     kernel.processExited(code, reason);
@@ -825,7 +831,9 @@ async function openCodexSession(
     rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
     records: () => kernel.records(),
     graph: () => kernel.graph(),
+    realtime: realtime.handle,
     dispose: guard(() => kernel.dispose(async () => {
+      realtime.exited("session disposed");
       client.kill();
       // Wait for release of the process and its resources. Turn cleanup is synchronous.
       try { await client.exited; } finally { secretAnswers.clear(); }
