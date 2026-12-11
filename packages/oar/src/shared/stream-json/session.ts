@@ -301,7 +301,7 @@ export async function streamJsonSession<S extends StreamJsonProjectionState>(
   const heldQueue: HeldStreamJsonInput[] = [];
   let dispatching = false;
   const nativeBusy = (): boolean => state.active !== null || state.projection.nativeTurnActive;
-  const compaction = streamJsonCompaction(kernel, profile, state, drainHeld, () => heldQueue.length > 0);
+  const compaction = streamJsonCompaction(kernel, profile, state, drainHeld, () => dispatching || heldQueue.length > 0);
   const busy = (): boolean => dispatching || nativeBusy() || compaction?.busy() === true;
   let canCancelQueued = false;
   const abortFallback = createAbortFallback(() => { child.kill(); });
@@ -476,10 +476,14 @@ export async function streamJsonSession<S extends StreamJsonProjectionState>(
       return kernel.control(body, (request) => {
         if (busy() || heldQueue.length > 0) { return { kind: "rejected", code: "busy", reason: "busy" }; }
         return withInputImages(capabilities, inputOptions?.images, (images) => {
+          const before = state.projection;
           state.active = request;
           state.projection = streamJsonPrompted(state.projection, inputOptions?.inputId, true, commandLifecycle);
-          child.write(userMessage(input, inputOptions?.inputId, images));
-          return { kind: "accepted" };
+          try { child.write(userMessage(input, inputOptions?.inputId, images)); return { kind: "accepted" }; }
+          catch (error) {
+            state.active = null; state.projection = before;
+            return { kind: "rejected" as const, code: "error" as const, reason: error instanceof Error ? error.message : String(error) };
+          }
         });
       });
     }),
@@ -517,8 +521,9 @@ export async function streamJsonSession<S extends StreamJsonProjectionState>(
       const blocked = kernel.unreachable() ?? (compaction?.busy() === true && !compaction.admitted()
         ? { kind: "rejected", code: "busy", reason: "Claude has not yet dispatched the compact command that abort would cancel" } as const : null);
       const request = kernel.request("toRuntime", { kind: "abort" }, { id: requestId });
-      if (blocked !== null || (!nativeBusy() && compaction?.busy() !== true && !(canCancelQueued && state.projection.unstartedInputs.size > 0))) {
-        return { request, response: kernel.respond(request.id, blocked ?? { kind: "rejected", code: "no_active_turn", reason: "no active turn" }) };
+      const refused = blocked ?? kernel.unreachable();
+      if (refused !== null || (!nativeBusy() && compaction?.busy() !== true && !(canCancelQueued && state.projection.unstartedInputs.size > 0))) {
+        return { request, response: kernel.respond(request.id, refused ?? { kind: "rejected", code: "no_active_turn", reason: "no active turn" }) };
       }
       // BYOK change: the caller's synchronous hook replaces the upstream cancellation observation; no interrupt goes out unless it returns.
       try { hooks.beforeInterrupt?.(); }
@@ -529,9 +534,7 @@ export async function streamJsonSession<S extends StreamJsonProjectionState>(
       aborting.add(requestId);
       const { promise, resolve } = Promise.withResolvers<ControlResult>();
       const unsubscribe = kernel.rawEvents((record) => {
-        if (record.kind === "response" && record.requestId === requestId) {
-          resolve({ request, response: record });
-        }
+        if (record.kind === "response" && record.requestId === requestId) { resolve({ request, response: record }); }
       });
       // BYOK change: pending until its write and Claude's answer settle. A refusal withdraws its
       // fallback attempt and its share of the abort mark; the fallback is armed only once the write is acknowledged.

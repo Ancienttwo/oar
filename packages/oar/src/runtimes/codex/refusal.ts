@@ -2,6 +2,8 @@
 import { RuntimeFailureError } from "../../contracts/runtime-failure-error.js";
 import type { FailureClass, ResponseBody } from "../../contracts/session.js";
 import { asRecord, type JsonRecord } from "../../shared/json.js";
+import { semverAtLeast } from "../../shared/semver.js";
+import { CODEX_EPHEMERAL_SINCE } from "./options.js";
 
 /*
  * Codex's refusals in its own words and codes, read into OAR's types
@@ -22,6 +24,12 @@ export function codexVersion(reply: JsonRecord): string | null {
 const NEEDS: Readonly<Record<string, { readonly since: string; readonly purpose: string }>> = {
   "thread/settings/update": { since: "0.133.0", purpose: "to set the effort of a resumed thread" },
 };
+
+/** Refuse `ephemeral: true` before sending `thread/start` or `thread/fork` when the running binary is below the verified floor or unreported. */
+export function codexEphemeralOpenRefusal(version: string | null, ephemeral: boolean | undefined, method: string): RuntimeFailureError | null {
+  if (ephemeral !== true || semverAtLeast(version ?? undefined, CODEX_EPHEMERAL_SINCE)) { return null; }
+  return outdated(version, `has no verified ${method} ephemeral support (SessionOptions.ephemeral)`, CODEX_EPHEMERAL_SINCE, { method });
+}
 
 /** Service tiers codex accepts from 0.129.0; earlier releases know only `fast` and `flex`. */
 const TIERS_SINCE_0_129 = new Set(["default", "priority"]);
