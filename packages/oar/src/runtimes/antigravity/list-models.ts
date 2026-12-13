@@ -96,7 +96,7 @@ export async function antigravityListModels(installation: AvailableInstallation,
     // session/close leaves the conversation saved. A live signal means the ACP tree finished
     // stopping within budget; after the deadline it may still be exiting, so the conversation stays.
     if (opened.conversation !== undefined && opened.signal?.aborted === false) {
-      await cleanOpenedConversation(installation.command, opened.conversation, options.env, deadline);
+      await cleanOpenedConversation(installation.command, opened.conversation, options, deadline);
     }
   }
 }
