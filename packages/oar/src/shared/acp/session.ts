@@ -196,7 +196,7 @@ export type { AcpSessionProfile } from "./profile.js";
  */
 
 // BYOK change: the caller passes the complete filtered environment, so a value is never a null removal.
-export type AcpSessionOptions = Omit<SessionOptions, "env" | "endTurnProcessesOnAbort"> & { readonly env: Readonly<Record<string, string>> };
+export type AcpSessionOptions = Omit<SessionOptions, "env" | "endTurnProcessesOnAbort" | "telemetry"> & { readonly env: Readonly<Record<string, string>> };
 
 // BYOK change: the record consumer is registered before any record is appended.
 export interface AcpSessionHooks {
