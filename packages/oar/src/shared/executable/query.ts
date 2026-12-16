@@ -1,4 +1,6 @@
+// BYOK change: Combine the active BYOK host cancellation signal into every query deadline (Apache-2.0).
 import { MAX_TIMER_MS } from "../timer.js";
+import { currentByokHost } from "../byok-host.js";
 
 /** A private child whose kill method stops its process tree and whose exit joins cleanup. */
 interface QueryProcess {
@@ -38,6 +40,10 @@ export async function withQueryDeadline<T>(
   cleanup: "joined" | "background" = "joined",
 ): Promise<T> {
   assertQueryTimeout(timeoutMs);
+  const hostSignal = currentByokHost()?.signal;
+  const effectiveSignal = signal === undefined ? hostSignal
+    : hostSignal === undefined || hostSignal === signal ? signal
+    : AbortSignal.any([signal, hostSignal]);
   const controller = new AbortController();
   const deadline = Promise.withResolvers<T>();
   const children = new Set<QueryProcess>();
@@ -56,7 +62,7 @@ export async function withQueryDeadline<T>(
     controller.abort(error);
   };
   const timer = setTimeout(stop, timeoutMs);
-  const release = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", stop); };
+  const release = (): void => { clearTimeout(timer); effectiveSignal?.removeEventListener("abort", stop); };
   // Settles once every tree has stopped or failed to; a failure is the tree's own to report.
   const releaseAfter = async (stopping: Promise<unknown>): Promise<void> => {
     try { await stopping; } finally { release(); }
@@ -66,8 +72,8 @@ export async function withQueryDeadline<T>(
   const work = async (): Promise<T> => {
     let answered = false;
     try {
-      if (signal?.aborted === true) { stop(); return await deadline.promise; }
-      signal?.addEventListener("abort", stop, { once: true });
+      if (effectiveSignal?.aborted === true) { stop(); return await deadline.promise; }
+      effectiveSignal?.addEventListener("abort", stop, { once: true });
       const reading = query(controller.signal, own);
       try {
         const answer = await Promise.race([reading, deadline.promise]);

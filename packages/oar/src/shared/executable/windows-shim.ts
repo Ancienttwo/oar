@@ -1,6 +1,6 @@
+// BYOK change: Remove `which` dependency; BYOK resolves Windows invocations through its own host authority (Apache-2.0).
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import which from "which";
 
 /*
  * A Windows npm/pnpm `.cmd` (or `.bat`) shim launched through a shell has its
@@ -167,18 +167,8 @@ function windowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
 }
 
 /** Search the child's cwd/PATH, without changing the host process's cwd. */
-function resolveWindowsCommand(command: string, options: WindowsSpawnOptions): string | null {
-  const cwd = options.cwd ?? process.cwd();
-  const env = options.env ?? process.env;
-  const searchPath = windowsEnv(env, "PATH") ?? windowsEnv(process.env, "PATH") ?? "";
-  const pathExt = windowsEnv(env, "PATHEXT") ?? windowsEnv(process.env, "PATHEXT");
-  const directories = /[\\/]/u.test(command) ? [cwd] : [cwd, ...searchPath.split(";")];
-  for (const directory of directories) {
-    const candidate = path.win32.resolve(cwd, directory.replace(/^"(.*)"$/u, "$1"), command);
-    const found = which.sync(candidate, { nothrow: true, ...(pathExt === undefined ? {} : { pathExt }) });
-    if (found !== null) { return found; }
-  }
-  return null;
+function resolveWindowsCommand(_command: string, _options: WindowsSpawnOptions): string | null {
+  throw new Error("BYOK resolves Windows invocations through its own host authority");
 }
 
 /**

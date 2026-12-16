@@ -1,10 +1,7 @@
-import { processShutdown } from "./executable/process-shutdown.js";
-import { StringDecoder } from "node:string_decoder";
-import spawn from "cross-spawn";
+// BYOK change: Fail closed on OAR login process spawns without cross-spawn (Apache-2.0).
 import type { AvailableInstallation, ExecutableInstallation } from "../contracts/installation.js";
 import type { LoginResult, LoginUnsupportedReason } from "../contracts/login.js";
-import { assertPositiveTimerMs, spawnChecked, OWN_PROCESS_GROUP, trackOwnedProcess, windowsSpawnTarget, type ProcessCleanupDiagnostics } from "./executable/index.js";
-import { hostWatchdogTarget } from "./executable/host-watchdog.js";
+import { assertPositiveTimerMs, type ProcessCleanupDiagnostics } from "./executable/index.js";
 import { locateExecutable } from "./installation.js";
 import { releaseVersion, versionAtLeast } from "./update.js";
 import { redactTokenShapes } from "./token-redaction.js";
@@ -103,115 +100,14 @@ export interface LoginProcess {
   stop(): void;
 }
 
-const PARTIAL_LIMIT = 64 * 1024;
-/** After the command exits, how long something it started may keep the output pipes. */
-const PIPE_DRAIN_MS = 2000;
-
-function readStream(
-  stream: NodeJS.ReadableStream | null,
-  name: LoginStream,
-  handlers: LoginOutputHandlers,
-): void {
-  if (stream === null) {
-    return;
-  }
-  const decoder = new StringDecoder("utf8");
-  let buffer = "";
-  stream.on("data", (chunk: Buffer) => {
-    buffer += decoder.write(chunk);
-    const lines = buffer.split(/\r\n|\n|\r/u);
-    buffer = (lines.pop() ?? "").slice(-PARTIAL_LIMIT);
-    for (const raw of lines) {
-      const line = stripTerminalEscapes(raw).trim();
-      if (line !== "") {
-        handlers.onLine(line, name);
-      }
-    }
-    if (buffer !== "") {
-      handlers.onPartial?.(stripTerminalEscapes(buffer), name);
-    }
-  });
-  stream.on("end", () => {
-    const line = stripTerminalEscapes(buffer + decoder.end()).trim();
-    buffer = "";
-    if (line !== "") {
-      handlers.onLine(line, name);
-    }
-  });
-}
-
-/**
- * Run a login command over pipes (no terminal), in its own process group on
- * POSIX, reading stdout and stderr alike, in `options.cwd` (default: the
- * host's). Nothing it prints is logged or forwarded except through `handlers`. Throws when the command cannot be
- * spawned at all (an invalid path on Windows). With `stopWithHost`, it runs
- * under a watchdog that stops it when the host dies, SIGKILL included
- * (host-watchdog.ts; none in a compiled single executable host): its stdin is then not connected, and `closeInput` stops it.
- */
 export function spawnLoginProcess(
-  command: string,
-  args: readonly string[],
-  env: NodeJS.ProcessEnv,
-  handlers: LoginOutputHandlers,
-  options: { readonly cwd?: string; readonly stopWithHost?: boolean } = {},
+  _command: string,
+  _args: readonly string[],
+  _env: NodeJS.ProcessEnv,
+  _handlers: LoginOutputHandlers,
+  _options: { readonly cwd?: string; readonly stopWithHost?: boolean } = {},
 ): LoginProcess {
-  const native = windowsSpawnTarget(command, args, { env });
-  const watched = options.stopWithHost === true ? hostWatchdogTarget(native, env) : null;
-  const target = watched ?? native;
-  const child = spawnChecked(() => spawn(target.command, [...target.args], {
-    env: watched?.env ?? env,
-    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-    stdio: ["pipe", "pipe", "pipe"],
-    // Windows: Node puts a child it does not detach in a job object that ends it the moment the host
-    // dies, before the watchdog can stop the command's tree; what the command started is outside that job.
-    detached: OWN_PROCESS_GROUP || watched !== null,
-    windowsHide: true,
-    windowsVerbatimArguments: target.windowsVerbatimArguments === true,
-  }));
-  trackOwnedProcess(child);
-  let running = true;
-  const shutdown = processShutdown(child, { killTree: true });
-  // A write racing the exit fails with EPIPE; the exit reports the outcome.
-  child.stdin?.on("error", () => {});
-  readStream(child.stdout, "stdout", handlers);
-  readStream(child.stderr, "stderr", handlers);
-  const drained = new Promise<LoginProcessExit>((resolve) => {
-    child.once("error", (error) => {
-      running = false;
-      shutdown.nativeExited();
-      resolve({ exitCode: null, signal: null, error: error.message });
-    });
-    child.once("exit", (exitCode: number | null, signal: NodeJS.Signals | null) => {
-      running = false;
-      shutdown.nativeExited();
-      // Something the command started may hold the output pipes open.
-      setTimeout(() => {
-        resolve({ exitCode, signal });
-      }, PIPE_DRAIN_MS).unref();
-    });
-    // `close` waits for the output pipes, so every line is read before the exit is reported.
-    child.once("close", (exitCode: number | null, signal: NodeJS.Signals | null) => {
-      running = false;
-      resolve({ exitCode, signal });
-    });
-  });
-  return {
-    exited: (async () => {
-      const exit = await drained;
-      await shutdown.finished;
-      const cleanup = shutdown.diagnostics();
-      return cleanup === undefined ? exit : { ...exit, cleanup };
-    })(),
-    write(text) {
-      if (running && !shutdown.stopping() && child.stdin?.writable === true) {
-        child.stdin.write(text);
-      }
-    },
-    closeInput() {
-      child.stdin?.end();
-    },
-    stop() { shutdown.stop(); },
-  };
+  throw new Error("BYOK does not spawn OAR login processes");
 }
 
 export type LoginStop = "timed_out" | "cancelled";
