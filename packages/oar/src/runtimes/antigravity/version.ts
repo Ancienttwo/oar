@@ -12,7 +12,7 @@ export function readAntigravityVersion(stdout: string): string | undefined {
   return /^(\d+\.\d+\.\d+(?:-[A-Za-z\d.-]+)?)$/u.exec(stdout.trim())?.[1];
 }
 
-type VersionRefusal = Omit<VersionUnsupportedInstallation, "via" | "command">;
+type VersionRefusal = Omit<VersionUnsupportedInstallation, "via" | "command" | "requiredVersion"> & { readonly requiredVersion: string };
 
 function isAcceptedVersion(version: string | undefined): version is string {
   return version !== undefined && /^\d+\.\d+\.\d+$/u.test(version) && versionAtLeast(version, ANTIGRAVITY_MINIMUM_VERSION);
@@ -21,7 +21,7 @@ function isAcceptedVersion(version: string | undefined): version is string {
 function refusal(version: string | undefined): VersionRefusal {
   return {
     kind: "unsupported" as const, code: "version_unsupported" as const,
-    reason: `Antigravity requires a stable agy CLI ${ANTIGRAVITY_MINIMUM_VERSION} or newer with native ACP; this installation reports ${version ?? "an unrecognized CLI version"}`,
+    reason: `Antigravity requires a stable agy CLI ${ANTIGRAVITY_MINIMUM_VERSION} or newer with native ACP; this installation reports ${version === undefined ? "an unrecognized CLI version" : readAntigravityVersion(version) ?? "an unrecognized CLI version"}`,
     ...(version === undefined || readAntigravityVersion(version) === undefined ? {} : { installedVersion: version }), requiredVersion: ANTIGRAVITY_MINIMUM_VERSION,
   };
 }

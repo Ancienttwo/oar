@@ -72,7 +72,7 @@ export function dshAgentOptions(options: Pick<SessionOptions, "model" | "effort"
   if (model === undefined) { return controls; }
   const separator = model.indexOf("/");
   if (separator <= 0 || separator === model.length - 1) {
-    throw new UnsupportedOptionError("model", `DSH selects a model as provider/model, not ${JSON.stringify(model)}`);
+    throw new UnsupportedOptionError("model", "DSH requires a model in provider/model form");
   }
   return { provider: model.slice(0, separator), model: model.slice(separator + 1), ...controls };
 }
