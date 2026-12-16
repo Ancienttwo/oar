@@ -1,4 +1,5 @@
 /* oxlint-disable import/max-dependencies -- Claude composes its native usage, context, failure and task meanings with the shared protocol. */
+// BYOK change: keep root context and metering state across child results (Apache-2.0).
 import { claudeServiceTierEvents } from "./service-tier.js";
 import type { UtcInstant } from "../../contracts/account-usage.js";
 import type { RuntimeEventBody, TokenTotals, TurnOutcome } from "../../contracts/session.js";
@@ -143,6 +144,13 @@ export const claudeProjectionProfile: StreamJsonProjectionProfile<ClaudeProjecti
   },
   user: (state, message, root) => root && state.lastAssistantUuid !== null && contentBlocks(message).some((block) => block.type === "tool_result") ? { ...state, lastAssistantUuid: null } : state,
   result: (state, message, agentPath) => {
+    const key = pathKey(agentPath);
+    const outcome = resultOutcome(state, message, state.assistantFailures.get(key));
+    const remaining = new Map(state.assistantFailures);
+    remaining.delete(key);
+    if (agentPath.length > 0) {
+      return { state: { ...state, assistantFailures: remaining }, outcome, before: [], after: [] };
+    }
     const accumulated = accumulate(state, agentPath, message);
     const running = foldModelUsage(state.modelUsage, message);
     const { context, cacheWriteByTtl, reading } = claudeContextUsage(state.context, message);
@@ -155,14 +163,9 @@ export const claudeProjectionProfile: StreamJsonProjectionProfile<ClaudeProjecti
         ...(cacheWriteByTtl === undefined ? {} : { cacheWriteByTtl }),
       } });
     }
-    const root = agentPath.length === 0;
-    const key = pathKey(agentPath);
-    const outcome = resultOutcome(state, message, state.assistantFailures.get(key));
-    const remaining = new Map(state.assistantFailures);
-    remaining.delete(key);
     // No anchor on an aborted turn: a fork through it loses the interruption (lastAssistantUuid).
-    const anchor = root && outcome.kind !== "aborted" ? state.lastAssistantUuid : null;
-    return { state: { ...(accumulated?.state ?? state), modelUsage: running.usage, context: reading, assistantFailures: remaining, ...(root ? { lastAssistantUuid: null } : {}) },
+    const anchor = outcome.kind === "aborted" ? null : state.lastAssistantUuid;
+    return { state: { ...(accumulated?.state ?? state), modelUsage: running.usage, context: reading, assistantFailures: remaining, lastAssistantUuid: null },
       outcome, before, ...(anchor === null ? {} : { forkAnchor: anchor }) };
   },
   init: claudeServiceTierEvents,
