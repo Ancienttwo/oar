@@ -1,4 +1,4 @@
-/* oxlint-disable import/max-dependencies, eslint/max-lines -- The turn driver composes input, protocol, projection and cancellation ownership, and reads as one state machine. */
+// BYOK change: Modified from OAR bc1b2ac so a failed prompt reads its turn frames only after earlier notifications are recorded, and a native cancel follows a read of the agent's descendants (Apache-2.0).
 import type {
   InputImage, InputOptions, RawEvent, RuntimeEventBody, RequestRecord,
   ResponseBody, SessionCapabilities, TurnOutcome,
@@ -7,18 +7,29 @@ import { enqueueHeld, withdrawHeld } from "../held-input.js";
 import { withInputImages } from "../input-images.js";
 import { inputBytesRefusal } from "../control-input.js";
 import { asRecord, type JsonRecord } from "../json.js";
-import type { CancellationObservation } from "../executable/process-cancellation.js";
 import type { SessionKernel } from "../session-kernel.js";
 import { AcpError, acpProcessExitedError } from "./errors.js";
 import { type AcpSessionProfile, type UsageUpdateGate } from "./profile.js";
 import { acpPrompt, promptAcp } from "./prompt.js";
 import { methods, type AcpProcess } from "./process.js";
-import { acpErrorNative, acpFailureOutcome, defaultAcpPromptOutcome } from "./projection.js";
+import {
+  acpErrorNative,
+  acpFailureOutcome,
+  defaultAcpPromptOutcome,
+} from "./projection.js";
 
 /**
  * Owns the active turn, replies, queue and cancellation. Native replies end
  * turns; refused steers drop only their input; process exit has its own response.
  */
+/**
+ * BYOK change: how long a turn waits for a runtime to honor `session/cancel`
+ * before the fallback stops it, when the profile names no `abortTimeoutMs`.
+ * The cancel write itself gets the same bound: a runtime that has not taken
+ * the cancel off its stdin by then would not honor it before the fallback.
+ */
+const DEFAULT_ABORT_TIMEOUT_MS = 10_000;
+
 export interface ActiveTurn {
   /** The prompt request that opened this turn; null for a spontaneous (queue-drained) turn. */
   readonly request: RequestRecord | null;
@@ -29,9 +40,13 @@ export interface ActiveTurn {
   /** Replies received before the SDK notification flush and final record publication. */
   readonly answered: Set<number>;
   abortRequested: boolean;
-  abortInFlight: Promise<ResponseBody> | null;
+  /** BYOK change: the answer of the cancel write in flight, shared by an abort that arrives meanwhile. */
+  cancelWrite?: Promise<ResponseBody> | undefined;
+  /** BYOK change: settled when the turn closes, for an abort fenced after the prompt answer was decoded. */
+  closed?: PromiseWithResolvers<void>;
+  /** BYOK change: a cancel write of this turn did not complete within its bound; this turn writes no second one. */
+  stdinUnwritable?: true;
   fallback: NodeJS.Timeout | null;
-  cancellation?: CancellationObservation | undefined;
 }
 
 export interface AcpTurns {
@@ -41,8 +56,6 @@ export interface AcpTurns {
   /** Reserve native cancellation ownership for a dedicated control (or a turn the runtime runs on its own, `null`), without fabricating a prompt. */
   beginOperation(request: RequestRecord | null): ActiveTurn;
   finishOperation(state: ActiveTurn): void;
-  /** Null outside observation so ordinary input keeps its synchronous dispatch. */
-  pendingCancellation(): Promise<CancellationObservation> | null;
   /** Open a turn with one prompt RPC; rejected when the process is gone or its images can't go (`inputImagesRefusal`). */
   begin(request: RequestRecord | null, input: string, images?: readonly InputImage[]): ResponseBody;
   /** Another prompt RPC inside the active turn (the profile's steer params); rejected like `begin`. */
@@ -66,12 +79,17 @@ export function createAcpTurns(deps: {
   readonly capabilities: Pick<SessionCapabilities, "images">;
   readonly promptMeta?: JsonRecord | undefined;
   readonly promptUsage: (response: JsonRecord) => RuntimeEventBody | null;
+  readonly protectImage: (data: string) => void;
   readonly fallback?: (request: RequestRecord) => Promise<void>;
   readonly operationBusy?: () => boolean;
   /** Native turns (`nativeTurns`): params naming a prompt from its input id, and what a closing turn hands on (native-turns.ts). */ readonly native?: { readonly promptParams: (inputId: string | undefined) => JsonRecord; readonly afterClose: () => readonly RuntimeEventBody[] } | undefined;
 }): AcpTurns {
   const { kernel, runtime, profile, usageGate, capabilities, promptUsage, promptMeta } = deps;
   const rootId = kernel.sessionId;
+  const protectedPrompt: typeof acpPrompt = (input, images) => {
+    for (const image of images ?? []) deps.protectImage(image.data);
+    return acpPrompt(input, images);
+  };
   const held: { readonly inputId: string | undefined; readonly input: string; readonly images: readonly InputImage[] | undefined; readonly request: RequestRecord; readonly prompt: JsonRecord[]; accepted: boolean }[] = [];
   let dispatching = false;
   let spawned = false;
@@ -84,9 +102,8 @@ export function createAcpTurns(deps: {
   });
   let active: ActiveTurn | null = null;
   let nextRequest = 0;
-  let observingCancellation: Promise<CancellationObservation> | null = null;
+
   const closeTurn = (state: ActiveTurn): readonly RuntimeEventBody[] => {
-    state.cancellation?.complete();
     if (state.fallback !== null) {
       clearTimeout(state.fallback);
       state.fallback = null;
@@ -94,6 +111,7 @@ export function createAcpTurns(deps: {
     if (active === state) {
       active = null;
     }
+    state.closed?.resolve();
     queueMicrotask(drainHeld); return deps.native?.afterClose() ?? [];
   };
   const finishRequest = (
@@ -143,6 +161,7 @@ export function createAcpTurns(deps: {
         });
         // Kimi's bounded late-usage wait precedes turn end so contextUsage()
         // at that end includes this turn's usage.
+        if (state.cancelWrite !== undefined) { await state.cancelWrite; } // BYOK change: see the failure branch.
         await usageGate.settleAfterPrompt(profile, state.abortRequested);
         const usage = promptUsage(result);
         const rootTurnRecords = (): readonly RawEvent[] => kernel.records().filter(record =>
@@ -167,6 +186,19 @@ export function createAcpTurns(deps: {
           return;
         }
         const receivedAt = Date.now();
+        // BYOK change: a failed prompt reads its turn frames only after the
+        // notifications received before the failure are recorded. The SDK
+        // rejects the prompt as soon as it reads the error, while a
+        // notification from the same pipe read is still in its microtask
+        // handler chain (grok's retry_state names the failure class). One
+        // event-loop turn drains that chain, as promptAcp already yields on
+        // success.
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        // BYOK change: an abort whose cancel write is still pending decides
+        // whether this failure is the abort's; a rejected write clears the mark.
+        if (state.cancelWrite !== undefined) { await state.cancelWrite; }
         const turnFrames = kernel.records().flatMap((record) => (record.kind === "frame" && record.seq > state.since ? [record.body] : []));
         const outcome = state.abortRequested ? { kind: "aborted" as const } : acpFailureOutcome(error, turnFrames, profile.failureOutcome, receivedAt);
         const refused = steered !== undefined && (profile.isSteerRefusal?.(error) === true || profile.steerOutcomeIsLatest !== true
@@ -198,18 +230,17 @@ export function createAcpTurns(deps: {
       pending: new Set(),
       answered: new Set(),
       abortRequested: false,
-      abortInFlight: null,
       fallback: null,
     };
     active = state;
     return state;
   };
   const begin = (request: RequestRecord | null, input: string, images?: readonly InputImage[]): ResponseBody =>
-    inputBytesRefusal(profile.maxInputBytes, input) ?? withInputImages(capabilities, images, (loaded) => open(request, acpPrompt(input, loaded)));
+    inputBytesRefusal(profile.maxInputBytes, input) ?? withInputImages(capabilities, images, (loaded) => open(request, protectedPrompt(input, loaded)));
   function drainHeld(): void {
     // Held input is dropped once the stream says the runtime is unreachable
     // (an `exited` response or a `dispose` request), not by an adapter flag.
-    if (!spawned || kernel.unreachable() !== null || active !== null || runtime.closed || observingCancellation !== null || deps.operationBusy?.() === true) {
+    if (!spawned || kernel.unreachable() !== null || active !== null || runtime.closed || deps.operationBusy?.() === true) {
       return;
     }
     // Taken off `held` in the same step it is sent: a withdraw after this finds it gone.
@@ -226,13 +257,13 @@ export function createAcpTurns(deps: {
       } finally { dispatching = false; }
     }
   }
+
   return {
     active: () => active,
     queued: () => dispatching || held.length > 0,
     drain: drainHeld,
     beginOperation,
     finishOperation: (state) => { closeTurn(state); },
-    pendingCancellation: (): Promise<CancellationObservation> | null => observingCancellation,
     begin,
     async steer(state, input, options, extraParams) {
       await runtime.spawned;
@@ -245,62 +276,76 @@ export function createAcpTurns(deps: {
       // oxlint-disable-next-line typescript/promise-function-async -- Return the dispatch receipt promise without another async wrapper.
       return inputBytesRefusal(profile.maxInputBytes, input) ?? withInputImages(capabilities, options?.images, (loaded) => {
         const admission = Promise.withResolvers<ResponseBody>();
-        startVendorPrompt(state, acpPrompt(input, loaded), extraParams, { inputId: options?.inputId, respond: admission.resolve });
+        startVendorPrompt(state, protectedPrompt(input, loaded), extraParams, { inputId: options?.inputId, respond: admission.resolve });
         return admission.promise;
       });
     },
     async abort(state, request) {
-      if (state.abortInFlight !== null) { return state.abortInFlight; }
-      if (!state.abortRequested) {
-        // Isolated user abort can orphan tools while leaving this process
-        // reusable. Dispose already prepared its whole-process cleanup;
-        // shared cancellation must never claim the pool's descendants.
-        if (request !== undefined && deps.fallback === undefined) {
-          observingCancellation ??= runtime.observeCancellation();
-          const window = observingCancellation;
-          try { state.cancellation = await window; }
-          finally {
-            if (observingCancellation === window) { observingCancellation = null; queueMicrotask(drainHeld); }
-          }
-          if (active !== state || runtime.closed || kernel.unreachable() !== null) {
-            state.cancellation.complete();
-            state.cancellation = undefined;
-            return runtime.closed ? gone() : { kind: "rejected", code: "no_active_turn", reason: "turn ended before cancellation was sent" };
-          }
+      if (state.cancelWrite !== undefined) { return state.cancelWrite; }
+      // BYOK change: once every prompt of the turn has its answer decoded, the
+      // runtime has ended it, and a session-wide cancel would reach whatever it
+      // runs next. Send none; answer when the turn's closing frame is out.
+      if (!state.abortRequested && state.pending.size > 0 && [...state.pending].every((number) => state.answered.has(number))) {
+        if (active === state) {
+          state.closed ??= Promise.withResolvers<void>();
+          await state.closed.promise;
         }
-        // Another abort can dispatch while this one awaits the shared observation.
-        if (active?.abortInFlight !== null && active?.abortInFlight !== undefined) { return active.abortInFlight; }
-        if (active?.abortRequested === true) { return { kind: "accepted" }; }
+        return { kind: "rejected", code: "no_active_turn", reason: "turn ended before cancellation was sent" };
+      }
+      if (!state.abortRequested) {
+        if (state.stdinUnwritable === true) {
+          return { kind: "rejected", code: "error", reason: "an earlier session/cancel write of this turn did not complete; no second one is written" };
+        }
+        // BYOK change: no upstream observation window. The injected process
+        // remembers the agent's descendants synchronously before the native
+        // cancel can orphan them; the SDK process-tree authority kills those
+        // still alive at dispose. No cancel goes out unless the read succeeded.
+        try {
+          runtime.observeDescendants();
+        } catch (error) {
+          return { kind: "rejected", code: "error", reason: error instanceof Error ? error.message : String(error) };
+        }
         state.abortRequested = true;
-        const cancel = (async (): Promise<ResponseBody> => {
-          try {
-            state.cancellation?.commit();
-            await runtime.connection.agent.notify(methods.agent.session.cancel, { sessionId: rootId });
-          } catch (error) {
+        // BYOK change: a failed cancel write leaves the turn as it was, so a
+        // retry sends the cancel again and a later prompt error stays a failure.
+        // A write that does not complete within the bound counts as failed, and
+        // the turn's stdin as not writable: the prompt's own end decides the turn.
+        const abortTimeoutMs = profile.abortTimeoutMs ?? DEFAULT_ABORT_TIMEOUT_MS;
+        const write = (async (): Promise<ResponseBody> => {
+          let timer: NodeJS.Timeout | undefined;
+          const bound = new Promise<{ readonly timedOut: true }>((resolve) => {
+            timer = setTimeout(() => resolve({ timedOut: true }), abortTimeoutMs);
+            timer.unref();
+          });
+          const sent = runtime.connection.agent.notify(methods.agent.session.cancel, { sessionId: rootId })
+            .then(() => null, (error: unknown) => ({ error }));
+          const result = await Promise.race([sent, bound]);
+          clearTimeout(timer);
+          if (result !== null) {
             state.abortRequested = false;
-            state.cancellation?.complete();
-            state.cancellation = undefined;
-            return { kind: "rejected", code: "error", reason: error instanceof Error ? error.message : String(error) };
-          } finally {
-            state.abortInFlight = null;
+            if ("timedOut" in result) {
+              state.stdinUnwritable = true;
+              return { kind: "rejected", code: "error", reason: `session/cancel write did not complete within ${abortTimeoutMs} ms` };
+            }
+            return { kind: "rejected", code: "error", reason: result.error instanceof Error ? result.error.message : String(result.error) };
           }
           // A stalled shared prompt releases only this root; isolated fallback
           // stops its own process and records the observed exit.
-          if (active === state) {
-            state.fallback = setTimeout(() => {
-              if (active === state) {
-                if (deps.fallback !== undefined && request !== undefined) {
-                  closeTurn(state); held.splice(0);
-                  void deps.fallback(request);
-                } else { runtime.kill(); }
-              }
-            }, profile.abortTimeoutMs ?? 10_000);
-            state.fallback.unref();
-          }
+          state.fallback = setTimeout(() => {
+            if (active === state) {
+              if (deps.fallback !== undefined && request !== undefined) {
+                closeTurn(state); held.splice(0);
+                void deps.fallback(request);
+              } else { runtime.kill(); }
+            }
+          }, abortTimeoutMs);
+          state.fallback.unref();
           return { kind: "accepted" };
         })();
-        state.abortInFlight = cancel;
-        return cancel;
+        state.cancelWrite = write;
+        const answer = await write;
+        if (state.cancelWrite === write) { state.cancelWrite = undefined; }
+        return answer;
       }
       return { kind: "accepted" };
     },
@@ -309,7 +354,7 @@ export function createAcpTurns(deps: {
         return gone();
       }
       return inputBytesRefusal(profile.maxInputBytes, input) ?? withInputImages(capabilities, images, (loaded) => {
-        enqueueHeld(held, { inputId, input, images, request, prompt: acpPrompt(input, loaded), accepted: false });
+        enqueueHeld(held, { inputId, input, images, request, prompt: protectedPrompt(input, loaded), accepted: false });
         return { kind: "accepted", queued: "adapter" };
       });
     },

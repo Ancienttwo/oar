@@ -1,3 +1,5 @@
+// BYOK change: Default env is empty so version probes never inherit ambient process.env (Apache-2.0).
+import { byokExplicitInheritedEnv } from "../byok-host.js";
 import { runExecutable } from "./run.js";
 import { assertRan } from "./diagnostics.js";
 
@@ -17,7 +19,7 @@ export async function readExecutableVersion(
   executable: string,
   timeoutMs?: number,
   read: VersionReader = firstLine,
-  env: Readonly<NodeJS.ProcessEnv> = process.env,
+  env: Readonly<NodeJS.ProcessEnv> = byokExplicitInheritedEnv(),
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   const result = await runExecutable(

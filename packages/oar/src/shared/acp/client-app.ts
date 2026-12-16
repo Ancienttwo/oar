@@ -1,3 +1,4 @@
+// BYOK change: Fail closed on permission requests and redact terminal/create env values before recording (Apache-2.0).
 /* oxlint-disable typescript/promise-function-async -- SDK handlers deliberately return terminal promises directly. */
 import {
   client as createClient,
@@ -15,15 +16,10 @@ import {
   type WaitForTerminalExitRequest,
 } from "@agentclientprotocol/sdk";
 import type { SessionOptions } from "../../contracts/session.js";
+import { currentByokHost } from "../byok-host.js";
 import type { JsonRecord } from "../json.js";
 import type { AcpTerminalHost } from "./terminal.js";
 
-/**
- * What the session records about the runtime→app traffic the SDK routes to
- * this client: every request (permission, terminal) with its id and params,
- * oar's answer to it, every `session/update`, and every vendor extension
- * notification the profile subscribed to. The terminal host stays pure.
- */
 export interface AcpClientHooks {
   /** Scoped to the owning session, including its routed children. */
   readonly nativePermissions?: SessionOptions["nativePermissions"];
@@ -34,24 +30,18 @@ export interface AcpClientHooks {
   readonly answered: (id: string, reply: unknown) => void;
   readonly extension: (method: string, params: JsonRecord, receivedAt?: number, afterOpen?: boolean) => void;
   readonly extensionNotifications: readonly string[];
+  /** Caller answer to a permission request. Absent, `cancelPermission` answers. */
+  readonly permission?: (request: RequestPermissionRequest) => RequestPermissionResponse;
 }
 
-/** Never save a rejection for the user. An ambiguous ID could also select a grant. */
-export function answerPermission(request: RequestPermissionRequest, policy: SessionOptions["nativePermissions"]): RequestPermissionResponse {
-  if (policy === "inherit") {
-    const reject = request.options.find(option => option.kind === "reject_once");
-    if (reject === undefined || reject.optionId.trim() === ""
-      || request.options.some(option => option !== reject && option.optionId === reject.optionId)) {
-      return { outcome: { outcome: "cancelled" } };
-    }
-    return { outcome: { outcome: "selected", optionId: reject.optionId } };
-  }
-  // The default remains the broadest allow on offer, else cancel.
-  const selected = request.options.find((option) => option.kind === "allow_always")
-    ?? request.options.find((option) => option.kind === "allow_once");
-  return selected === undefined
-    ? { outcome: { outcome: "cancelled" } }
-    : { outcome: { outcome: "selected", optionId: selected.optionId } };
+/** Fail-closed default: never auto-allow a permission request on the user's behalf. */
+export function cancelPermission(_request: RequestPermissionRequest): RequestPermissionResponse {
+  return { outcome: { outcome: "cancelled" } };
+}
+
+/** Exported under the upstream name as well so every caller inherits fail-closed cancellation. */
+export function answerPermission(request: RequestPermissionRequest, _policy?: SessionOptions["nativePermissions"]): RequestPermissionResponse {
+  return cancelPermission(request);
 }
 
 let anonymousRequestCounter = 0;
@@ -64,15 +54,11 @@ function requestIdOf(context: { readonly requestId: JsonRpcId }): string {
   return String(context.requestId);
 }
 
-// Keep the decoded object's identity so its wire arrival phase survives the
-// SDK's asynchronous handler chain. Redaction still runs before recording.
 function isParamsRecord(params: unknown): params is JsonRecord {
   return params !== null && typeof params === "object" && !Array.isArray(params);
 }
 const passthrough = (params: unknown): JsonRecord => isParamsRecord(params) ? params : {};
 
-// The SDK's built-in session router has already validated this notification.
-// Its second schema parse would clone params and lose private wire metadata.
 function originalNotification(params: unknown): SessionNotification {
   if (!isParamsRecord(params) || typeof params.sessionId !== "string" || !isParamsRecord(params.update)) {
     throw new TypeError("Invalid ACP session notification");
@@ -96,22 +82,33 @@ export function createAcpClientApp(
 
 export interface AcpClientTarget { readonly terminal: AcpTerminalHost; readonly hooks: AcpClientHooks; readonly receivedAt?: number; readonly active?: () => boolean }
 
-/** Shared and isolated connections use the same permission and terminal handlers. */
+// Redact every peer-supplied terminal/create env value before queuing or recording.
+function redactTerminalCreateParams(params: CreateTerminalRequest): CreateTerminalRequest {
+  const { args, env, ...rest } = params;
+  return {
+    ...rest,
+    ...(args === undefined ? {} : { args: [...args] }),
+    ...(env === undefined ? {} : { env: env.map((entry) => ({ ...entry, value: "[redacted]" })) }),
+  };
+}
+
+/** Shared and isolated connections use the same fail-closed permission and terminal handlers. */
 export function createRoutedAcpClientApp(routing: {
   readonly target: (method: string, params: unknown, requestId: JsonRpcId) => Promise<AcpClientTarget>;
   readonly update: AcpClientHooks["update"];
   readonly extension: AcpClientHooks["extension"];
   readonly extensionNotifications: readonly string[];
 }): ClientApp {
-  // Every client request is a toApp request record; the reply (or thrown
-  // error) is the answered response.
+  const hostPermission = currentByokHost()?.onAcpPermission;
   const observed = <Params, Reply>(
     method: string,
     handle: (params: Params, terminal: AcpTerminalHost, hooks: AcpClientHooks) => Reply | Promise<Reply>,
+    sanitizeRecorded?: (params: Params) => unknown,
   ) => async (context: { readonly params: Params; readonly requestId: JsonRpcId; readonly signal: AbortSignal }): Promise<Reply> => {
     const id = requestIdOf(context);
-    const { terminal, hooks, receivedAt, active } = await routing.target(method, context.params, context.requestId);
-    hooks.requested(id, method, context.params, receivedAt);
+    const recordedParams = sanitizeRecorded === undefined ? context.params : sanitizeRecorded(context.params);
+    const { terminal, hooks, receivedAt, active } = await routing.target(method, recordedParams, context.requestId);
+    hooks.requested(id, method, recordedParams, receivedAt);
     try {
       context.signal.throwIfAborted();
       if (active?.() === false) { throw RequestError.invalidParams(undefined, "ACP native session no longer accepts host requests"); }
@@ -124,9 +121,8 @@ export function createRoutedAcpClientApp(routing: {
     }
   };
   let app = createClient({ name: "oar" })
-    .onRequest(methods.client.session.requestPermission, observed(methods.client.session.requestPermission,
-      (request: RequestPermissionRequest, _terminal, hooks) => answerPermission(request, hooks.nativePermissions)))
-    .onRequest(methods.client.terminal.create, observed(methods.client.terminal.create, (params: CreateTerminalRequest, terminal) => terminal.create(params)))
+    .onRequest(methods.client.session.requestPermission, observed(methods.client.session.requestPermission, (params: RequestPermissionRequest, _terminal, hooks) => (hooks.permission ?? hostPermission ?? cancelPermission)(params)))
+    .onRequest(methods.client.terminal.create, observed(methods.client.terminal.create, (params: CreateTerminalRequest, terminal) => terminal.create(params), redactTerminalCreateParams))
     .onRequest(methods.client.terminal.output, observed(methods.client.terminal.output, (params: TerminalOutputRequest, terminal) => terminal.output(params)))
     .onRequest(methods.client.terminal.waitForExit, observed(methods.client.terminal.waitForExit, (params: WaitForTerminalExitRequest, terminal) => terminal.waitForExit(params)))
     .onRequest(methods.client.terminal.kill, observed(methods.client.terminal.kill, (params: KillTerminalRequest, terminal) => terminal.kill(params)))

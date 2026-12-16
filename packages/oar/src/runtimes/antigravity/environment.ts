@@ -1,4 +1,6 @@
+// BYOK change: Default inherited environment is empty so Antigravity never inherits ambient process.env (Apache-2.0).
 import type { SessionOptions } from "../../contracts/session.js";
+import { byokExplicitInheritedEnv } from "../../shared/byok-host.js";
 import { environmentValue, sessionEnvironment } from "../../shared/environment.js";
 
 /** Native env flag that suppresses agy's detached `--bg-updater` child (literal `"true"` only). */
@@ -26,7 +28,7 @@ function hasEnvironmentKey(
  */
 export function antigravityEnvOverlay(
   overlay: SessionOptions["env"],
-  inherited: Readonly<NodeJS.ProcessEnv> = process.env,
+  inherited: Readonly<NodeJS.ProcessEnv> = byokExplicitInheritedEnv(),
   platform: NodeJS.Platform = process.platform,
 ): SessionOptions["env"] {
   if (
@@ -41,7 +43,7 @@ export function antigravityEnvOverlay(
 /** Resolve an Antigravity child environment with the native auto-updater disabled by default. */
 export function antigravityEnvironment(
   overlay: SessionOptions["env"],
-  inherited: Readonly<NodeJS.ProcessEnv> = process.env,
+  inherited: Readonly<NodeJS.ProcessEnv> = byokExplicitInheritedEnv(),
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   return sessionEnvironment(antigravityEnvOverlay(overlay, inherited, platform), inherited, platform);

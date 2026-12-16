@@ -1,9 +1,11 @@
+// BYOK change: Report unreadable startup data directory as typed AcpError and read host startupSignal (Apache-2.0).
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import type { SessionOptions } from "../../contracts/session.js";
+import { currentByokHost } from "../../shared/byok-host.js";
 import { environmentHome } from "../../shared/environment-home.js";
 import { environmentValue, sessionEnvironment } from "../../shared/environment.js";
-import { acpRequestTimeoutError } from "../../shared/acp/errors.js";
+import { AcpError, acpRequestTimeoutError } from "../../shared/acp/errors.js";
 
 interface Waiter { readonly grant: () => void }
 const directories = new Map<string, Waiter[]>();
@@ -48,9 +50,11 @@ function ownership(directory: string, waiters: Waiter[]): () => void {
  * Remove each release line's gate only after its corresponding native controls pass.
  */
 // oxlint-disable-next-line typescript/promise-function-async -- The uncontended path owns the lock synchronously; waiters resolve on release or cancellation.
-export function acquireOpenCodeStartup(options: SessionOptions, timeoutMs = 60_000, signal?: AbortSignal): Promise<() => void> {
+export function acquireOpenCodeStartup(options: SessionOptions, timeoutMs = 60_000, signal: AbortSignal | undefined = currentByokHost()?.startupSignal): Promise<() => void> {
   try { signal?.throwIfAborted(); } catch (error) { return Promise.reject(errorReason(error)); }
-  const directory = dataDirectory(options);
+  let directory: string;
+  try { directory = dataDirectory(options); }
+  catch { return Promise.reject(new AcpError("startup_directory", "OpenCode could not resolve its startup data directory")); }
   const existing = directories.get(directory);
   if (existing === undefined) {
     const waiters: Waiter[] = [];

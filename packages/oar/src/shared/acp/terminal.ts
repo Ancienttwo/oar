@@ -1,3 +1,4 @@
+// BYOK change: Route hosted ACP terminals through the fail-closed BYOK host seam with retryable disposal (Apache-2.0).
 /* oxlint-disable typescript/promise-function-async -- SDK handlers deliberately return terminal promises directly. */
 import {
   RequestError,
@@ -12,12 +13,11 @@ import {
   type WaitForTerminalExitRequest,
   type WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
-import { terminalLaunch } from "./terminal-launch.js";
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import spawn from "cross-spawn";
-import { spawnChecked, killProcessTree, OWN_PROCESS_GROUP, signalProcessGroup, trackOwnedProcess } from "../executable/index.js";
+import { byokCleanEnv, requireByokHost, type ByokTerminalProcess } from "../byok-host.js";
 
 const DEFAULT_OUTPUT_LIMIT = 4 * 1024 * 1024;
 const MAX_OUTPUT_LIMIT = 16 * 1024 * 1024;
@@ -27,8 +27,17 @@ interface ExitStatus {
   readonly signal: string | null;
 }
 
+export type AcpTerminalProcess = ByokTerminalProcess;
+
+export type SpawnAcpTerminal = (
+  command: string,
+  args: readonly string[],
+  options: { readonly cwd: string; readonly env: Readonly<Record<string, string>>; readonly shell: boolean },
+) => AcpTerminalProcess;
+
 interface TerminalState {
-  readonly child: ReturnType<typeof spawn>;
+  readonly process: AcpTerminalProcess;
+  readonly child: ChildProcess;
   readonly exited: Promise<ExitStatus>;
   readonly sessionId: string;
   readonly stderrDecoder: StringDecoder;
@@ -51,11 +60,6 @@ export interface AcpTerminalHost {
 
 /** The host a session owns: the runtime's terminal surface, plus ending chosen terminals. */
 export interface OwnedAcpTerminalHost extends AcpTerminalHost {
-  /**
-   * Stop these terminals' commands (their process groups; their trees on
-   * Windows) if still running, keeping the terminals so the runtime can still
-   * read and release them. Counts the commands it had to stop.
-   */
   end(terminalIds: readonly string[]): Promise<{ readonly signalled: number }>;
 }
 
@@ -120,26 +124,30 @@ function terminalFor(
 }
 
 async function stopTerminal(state: TerminalState): Promise<void> {
-  // Until `close`, something may still hold the output pipes: the command or
-  // a process it started (a shell's children). Killing the group reaches
-  // them all, so the pipes close and the wait below ends.
-  if (state.exitStatus === null) {
-    if (process.platform === "win32") {
-      killProcessTree(state.child);
-    } else {
-      signalProcessGroup(state.child, "SIGKILL");
-    }
-  }
+  await state.process.dispose();
   await state.exited;
 }
 
-/** Host implementation of ACP v1's typed terminal reverse-RPC surface. */
+/** Host implementation of ACP v1's typed terminal reverse-RPC surface over the BYOK host seam. */
 export function createAcpTerminalHost(
   cwd: string,
   environment: NodeJS.ProcessEnv,
   options: AcpTerminalHostOptions = {},
 ): OwnedAcpTerminalHost {
+  // Capture synchronously so late reverse-RPC callbacks never depend on AsyncLocalStorage propagation.
+  const host = requireByokHost("createAcpTerminalHost");
+  const baseEnv = byokCleanEnv(environment);
   const terminals = new Map<string, TerminalState>();
+  // Keep released/disposing terminals tracked until their tree is reaped so retries wait for them.
+  const stopping = new Map<string, TerminalState>();
+  let closing = false;
+  let disposal: Promise<void> | undefined;
+  const stop = async (state: TerminalState): Promise<void> => {
+    terminals.delete(state.terminalId);
+    stopping.set(state.terminalId, state);
+    await stopTerminal(state);
+    stopping.delete(state.terminalId);
+  };
 
   const create = async (params: CreateTerminalRequest): Promise<CreateTerminalResponse> => {
     if (params.command.length === 0) {
@@ -148,31 +156,30 @@ export function createAcpTerminalHost(
     if (params.cwd !== undefined && params.cwd !== null && !path.isAbsolute(params.cwd)) {
       invalid("ACP terminal cwd must be an absolute path");
     }
+    if (closing) {
+      throw RequestError.internalError(undefined, "ACP terminal host is disposed");
+    }
+    if (host.spawnTerminal === undefined) {
+      throw new Error("BYOK OAR host scope required for spawnTerminal");
+    }
     const terminalId = randomUUID();
-    const commandCwd = params.cwd ?? cwd;
-    const env = { ...environment, ...Object.fromEntries((params.env ?? []).map(({ name, value }) => [name, value])) };
-    const launch = terminalLaunch(params.command, params.args ?? [], commandCwd, env,
-      options.shellCommand === true && params.args === undefined, options.agentPid?.());
-    const child = spawnChecked(() => spawn(launch.command, launch.args, {
-      cwd: commandCwd,
-      env,
-      shell: launch.shell,
-      stdio: ["ignore", "pipe", "pipe"],
-      // Its own process group (POSIX): kill and release reach the command and
-      // everything it started, not only the shell that launched it.
-      detached: OWN_PROCESS_GROUP,
-      windowsHide: true,
-    }));
-    trackOwnedProcess(child);
+    const owned = host.spawnTerminal(params.command, params.args ?? [], {
+      cwd: params.cwd ?? cwd,
+      env: {
+        ...baseEnv,
+        ...Object.fromEntries((params.env ?? []).map(({ name, value }) => [name, value])),
+      },
+      shell: options.shellCommand === true && params.args === undefined,
+    });
+    const { child } = owned;
     const { stdout, stderr } = child;
     if (stdout === null || stderr === null) {
-      child.kill("SIGKILL");
+      await owned.dispose();
       throw RequestError.internalError(undefined, "ACP terminal process has no output streams");
     }
-    const { promise: spawned, resolve: resolveSpawned, reject: rejectSpawned } =
-      Promise.withResolvers<void>();
     const { promise: exited, resolve: resolveExited } = Promise.withResolvers<ExitStatus>();
     const state: TerminalState = {
+      process: owned,
       child,
       exited,
       sessionId: params.sessionId,
@@ -200,16 +207,14 @@ export function createAcpTerminalHost(
       state.exitStatus = status;
       resolveExited(status);
     };
-    child.once("spawn", resolveSpawned);
     child.once("close", (exitCode, signal) => {
       finish({ exitCode, signal });
     });
-    child.once("error", (error) => {
-      rejectSpawned(error);
+    child.once("error", () => {
       finish({ exitCode: null, signal: null });
     });
     try {
-      await spawned;
+      await owned.spawned;
     } catch (error) {
       terminals.delete(terminalId);
       throw RequestError.internalError(
@@ -238,19 +243,14 @@ export function createAcpTerminalHost(
   const kill = (params: KillTerminalRequest): KillTerminalResponse => {
     const state = terminalFor(terminals, params);
     if (state.exitStatus === null) {
-      if (process.platform === "win32") {
-        killProcessTree(state.child);
-      } else {
-        signalProcessGroup(state.child, "SIGTERM");
-      }
+      state.process.terminate();
     }
     return {};
   };
 
   const release = async (params: ReleaseTerminalRequest): Promise<ReleaseTerminalResponse> => {
     const state = terminalFor(terminals, params);
-    terminals.delete(state.terminalId);
-    await stopTerminal(state);
+    await stop(state);
     return {};
   };
 
@@ -268,12 +268,14 @@ export function createAcpTerminalHost(
       await Promise.all(running.map(async (state) => { await stopTerminal(state); }));
       return { signalled: running.length };
     },
-    async dispose() {
-      const active = [...terminals.values()];
-      terminals.clear();
-      await Promise.all(active.map(async (state) => {
-        await stopTerminal(state);
-      }));
+    dispose() {
+      closing = true;
+      disposal ??= Promise.all([...terminals.values(), ...stopping.values()].map(stop))
+        .then(() => undefined, (error: unknown) => {
+          disposal = undefined;
+          throw error;
+        });
+      return disposal;
     },
   };
 }
