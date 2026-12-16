@@ -68,7 +68,10 @@ export interface ByokOarHost {
   readonly dshLaunch?: ByokDshLaunch;
 }
 
-const storage = new AsyncLocalStorage<ByokOarHost>();
+// Share one AsyncLocalStorage across separate bundled entries (e.g., #byok-acp-runtime, #byok-oar-readers).
+const HOST_STORAGE_KEY = Symbol.for("@byok-sdk/oar-host-storage");
+const globalStore = globalThis as Record<PropertyKey, unknown>;
+const storage = (globalStore[HOST_STORAGE_KEY] ??= new AsyncLocalStorage<ByokOarHost>()) as AsyncLocalStorage<ByokOarHost>;
 
 /** Run `fn` inside an explicit BYOK OAR host scope; nested scopes inherit unspecified parent fields. */
 export function runWithByokOarHost<T>(host: ByokOarHost, fn: () => T): T {
