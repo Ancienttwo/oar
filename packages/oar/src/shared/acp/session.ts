@@ -4,6 +4,7 @@
 import type { SessionCleanup } from "../../contracts/placement.js";
 import type { AvailableInstallation } from "../../contracts/installation.js";
 import type {
+  AdapterSession,
   ControlResult,
   InputOptions,
   RawEvent,
@@ -25,7 +26,6 @@ import { manualCompaction, type CompactionOperation } from "../manual-compaction
 import type { ProcessLease, PooledProcess } from "../process-pool.js";
 import { processSessionLifecycle } from "../process-session.js";
 import { checkRetainedBytes } from "../record-retention.js";
-import { sealSession } from "../seal-session.js";
 import type { SessionCredentials } from "../session-credentials.js";
 import { createSessionKernel } from "../session-kernel.js";
 import { createAcpClientApp } from "./client-app.js";
@@ -391,7 +391,7 @@ async function openAcpRuntimeSession(
       try { const result = await method(...args); return cleanResult ? credentials.redactValue(result) : result; } catch (error) { throw credentials.redactValue(error); }
     };
 
-  return sealSession({
+  const adapter: AdapterSession = {
     id: kernel.sessionId,
     capabilities,
     prompt: guard((input: string, inputOptions?: InputOptions): Promise<ControlResult> => control({ kind: "prompt", input, ...inputOptions }, (request): ResponseBody =>
@@ -420,7 +420,8 @@ async function openAcpRuntimeSession(
       await runtime.exited;
       await terminalHost.dispose();
     }, () => terminalHost.dispose())),
-  });
+  };
+  return adapter as unknown as Session;
 }
 
 export interface SharedAcpSessionOwnership {
