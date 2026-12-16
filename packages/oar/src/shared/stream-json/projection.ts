@@ -1,4 +1,4 @@
-// BYOK change: Modified from OAR 6a14c78 so a root tool use that reuses a remembered id resets its attribution entry (Apache-2.0).
+// BYOK change: Reset root tool-use attribution entry when a remembered id is reused (Apache-2.0).
 import type { FrameBody, ResponseBody } from "../../contracts/session.js";
 import { asRecord, type JsonRecord } from "../json.js";
 import { streamJsonDuplicateInput, streamJsonInitialized, streamJsonInputLifecycle } from "./input-lifecycle.js";
