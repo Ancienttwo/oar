@@ -36,7 +36,10 @@ export async function runIsolated(command: string, args: readonly string[], opti
   }
 }
 
-export function isolatedOutput(result: Pick<IsolatedResult, "stdout" | "stderr">): string {
+export function isolatedOutput(result: Pick<IsolatedResult, "stdout" | "stderr" | "timedOut">, timeoutMs?: number, label?: string): string {
+  if (result.timedOut && timeoutMs !== undefined) {
+    return `${label ?? "command"} timed out after ${String(timeoutMs)}ms`;
+  }
   const stderr = result.stderr.trim();
   const stdout = result.stdout.trim();
   if (stderr !== "" && stdout !== "") { return `${stderr}\n${stdout}`; }

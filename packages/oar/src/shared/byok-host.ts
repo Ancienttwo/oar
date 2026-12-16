@@ -187,7 +187,7 @@ export function adaptByokLineProcess(child: ByokLineProcess): LineProcess {
     stopping: () => stopped,
     prepareShutdown: () => Promise.resolve(),
     markNativeStop: () => {},
-    observeCancellation: () => Promise.resolve({ ok: false, source: process.platform === "win32" ? "windows" : process.platform === "linux" ? "procfs" : "ps", elapsedMs: 0, reason: "missing_host" }),
+    observeCancellation: () => Promise.resolve({ commit() {}, complete() {} }),
     write,
     ...(child.writeAcknowledged === undefined ? {} : { writeAcknowledged: (text: string) => child.writeAcknowledged!(text) }),
     ...(child.observeDescendants === undefined ? {} : { observeDescendants: () => child.observeDescendants!() }),
