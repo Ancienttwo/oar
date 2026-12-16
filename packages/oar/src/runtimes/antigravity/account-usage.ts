@@ -6,7 +6,8 @@ import { remainingMs } from "../../shared/deadline.js";
 import { utcInstantFromDate } from "../../shared/instant.js";
 import { asNumber, asRecord, asRecordList, parseJson } from "../../shared/json.js";
 import { usedRatioFromRemaining } from "../../shared/usage-ratio.js";
-import { readAntigravityAuthStatus } from "./auth.js";
+// BYOK change: Import auth-status directly without login/ACP dependencies and omit token-file account probes (Apache-2.0).
+import { readAntigravityAuthStatus } from "./auth-status.js";
 import { antigravityEnvironment } from "./environment.js";
 
 /*
@@ -127,7 +128,7 @@ export const antigravityAccountUsage: AccountUsageReader = async (installation, 
   const timeoutMs = options.timeoutMs ?? 30_000;
   const deadline = Date.now() + timeoutMs;
   const snapshot = await withQueryDeadline<AccountUsageSnapshot>(USAGE, timeoutMs, async (signal) => {
-    const status = await readAntigravityAuthStatus(installation, { ...(options.env === undefined ? {} : { env: options.env }), timeoutMs: remainingMs(deadline, USAGE), includeAccount: true, signal });
+    const status = await readAntigravityAuthStatus(installation, { ...(options.env === undefined ? {} : { env: options.env }), timeoutMs: remainingMs(deadline, USAGE), signal });
     if (status.kind === "unknown" && status.code === "version_unsupported") {
       return { kind: "unsupported", reason: "version_unsupported",
         ...(status.installedVersion === undefined ? {} : { installedVersion: status.installedVersion }),
