@@ -1,6 +1,8 @@
+// BYOK change: Default sandbox env lookup is empty so ambient OAR_CODEX_SANDBOX is never inherited (Apache-2.0).
 import { UnsupportedOptionError } from "../../contracts/errors.js";
 import type { RefusedSessionOptions } from "../../contracts/runtime.js";
 import type { SessionOptions } from "../../contracts/session.js";
+import { byokExplicitInheritedEnv } from "../../shared/byok-host.js";
 import { environmentValue, sessionEnvironment } from "../../shared/environment.js";
 import type { JsonRecord } from "../../shared/json.js";
 import { semverAtLeast } from "../../shared/semver.js";
@@ -52,7 +54,7 @@ const CODEX_SANDBOX_MODES = new Set(["read-only", "workspace-write", "danger-ful
 const CODEX_SANDBOX_CONFIG_KEY = /^(?:sandbox_mode|default_permissions|["'](?:sandbox_mode|default_permissions)["'])\s*=|^(?:permissions|["']permissions["'])\s*[.=]/u;
 
 /** Effective sandbox override for this Codex open (`"inherit"` leaves native configuration in charge). */
-export function codexLaunchSandboxMode(options: SessionOptions, env: Readonly<NodeJS.ProcessEnv> = process.env): string {
+export function codexLaunchSandboxMode(options: SessionOptions, env: Readonly<NodeJS.ProcessEnv> = byokExplicitInheritedEnv()): string {
   // Default bypasses approvals and sandbox; nativePermissions: "inherit" wins per session over OAR_CODEX_SANDBOX.
   if (options.nativePermissions === "inherit") {
     return "inherit";
