@@ -1,3 +1,4 @@
+// BYOK change: Document retainedBytes coverage across frame, request, and response payloads and separate 16 MiB text limit (Apache-2.0).
 /* oxlint-disable max-lines -- SessionOptions documents the complete cross-runtime opening contract. */
 import type { OpenStep } from "./open-step.js";
 
@@ -51,9 +52,12 @@ export interface SessionOptions {
   /**
    * Bound what this process retains for records(), the query folds and cursor
    * replay. Past this many bytes, the oldest frames lose `native` and tool
-   * input and output, and are marked `elided`. Records, `seq`, event kinds,
-   * usage and text remain. Live observers still receive every record complete,
-   * so a host wanting the full history persists it. Omitted: retain everything.
+   * input and output, and are marked `elided`. BYOK change: request/response
+   * native payloads share this budget, and text and reasoning text have their
+   * own 16 MiB limit, past which the oldest frames lose them the same way; the
+   * newest frame is always whole. Records, `seq`, event kinds and usage remain.
+   * Live observers still receive every record complete, so a host wanting the
+   * full history persists it. Omitted: retain everything.
    */
   readonly retainedBytes?: number;
   /**

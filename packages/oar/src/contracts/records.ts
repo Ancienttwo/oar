@@ -1,3 +1,4 @@
+// BYOK change: Modified so a request or reply whose native payload retention removed says so, and a frame elided says it may lack text (Apache-2.0).
 /* oxlint-disable eslint/max-lines -- The record and event unions share one module. */
 import type { FileChange, ToolCallProgress, ToolOutputPart } from "./tool-output.js";
 import type { GoalSetOptions, GoalSnapshot } from "./goal.js";
@@ -87,7 +88,7 @@ export interface FrameBody {
   readonly native: unknown;
   /** What oar read out of the frame, in frame order; empty when oar read nothing. Only runtime-said kinds appear here. */
   readonly events: readonly RuntimeEventBody[];
-  readonly elided?: true; // `retainedBytes` removed `native` (now null) and tool input and output from this retained frame. Live observers received it complete.
+  readonly elided?: true; // BYOK change: retention trimmed this retained frame: `retainedBytes` removed `native` (now null) and tool input and output, or the text limit emptied its text and reasoning text, or both. Live observers received it complete.
 }
 export type ReasoningContent =
   | { readonly kind: "text"; readonly text: string }
@@ -234,7 +235,7 @@ export type EventBody = RuntimeEventBody | ControlEventBody;
  * `spanId` and `receivedAt` without the consumer touching the record. Lossy
  * by design (no `native`, no `type`), and always re-derivable from RawEvent via `eventsOf`.
  */
-export type Event = EventBody & RecordEnvelope & { readonly elided?: true }; // `elided`: its frame was trimmed, so tool input and output may be missing.
+export type Event = EventBody & RecordEnvelope & { readonly elided?: true }; // `elided`: its frame was trimmed, so tool input and output, text and reasoning text may be missing.
 export type RequestBody =
   | { readonly kind: "open"; readonly placement: PlacementRequest }
   | { readonly kind: "goal_set"; readonly options: GoalSetOptions }
@@ -254,7 +255,7 @@ export type RequestBody =
   | { readonly kind: "abort" }
   | { readonly kind: "dispose" }
   /** A runtime→app request, verbatim; `type` is the runtime's method/subtype. */
-  | { readonly kind: "native"; readonly type: string; readonly native: unknown };
+  | { readonly kind: "native"; readonly type: string; readonly native: unknown; readonly elided?: true }; // BYOK change: `elided`: `retainedBytes` set `native` to null.
 
 /**
  * Why a control action was not taken over, as one word an application can
@@ -293,11 +294,11 @@ export type ResponseBody =
   | { readonly kind: "cleanup"; readonly result: SessionCleanup }
   | SessionRelease
   /** The adapter (or runtime) took the action over. For prompt/steer/queue this is ONE deliberately weak promise: the caller's delivery obligation ENDS; do not resubmit, unless the stream later reports the input dropped (`input_dropped`, `ConversationInput.state` "dropped"), which hands it back. No guarantee it lands in the current turn, that the model attends to it, or that any business outcome happened; where input landed is the event stream's job. For withdraw it is a strong one: the held input was removed before it was sent, and the caller owns it again. `native` is the runtime's own acknowledgement when it gave one. `queued: "adapter"` means OAR still holds this queue input; actual dispatch is a new prompt carrying its input identity, never a second response. */
-  | { readonly kind: "accepted"; readonly native?: unknown; readonly queued?: "adapter" }
+  | { readonly kind: "accepted"; readonly native?: unknown; readonly queued?: "adapter"; readonly elided?: true }
   /** Not taken over; the caller still owns the input. `code` says why in one word; `reason` is the prose. */
-  | { readonly kind: "rejected"; readonly code: RejectionCode; readonly reason: string; readonly native?: unknown; readonly failure?: FailureClass }
+  | { readonly kind: "rejected"; readonly code: RejectionCode; readonly reason: string; readonly native?: unknown; readonly failure?: FailureClass; readonly elided?: true }
   /** oar's reply to a `toApp` request (e.g. the automatic permission grant), verbatim. */
-  | { readonly kind: "answered"; readonly native: unknown }
+  | { readonly kind: "answered"; readonly native: unknown; readonly elided?: true }
   /** The runtime process exited, an outcome the runtime cannot say itself. Answers a `dispose` request when oar caused it; also recorded for an unrequested exit, pointing at no request. Optional reason carries a native startup diagnostic, OAR termination or unverified descendant cleanup. */
   | { readonly kind: "exited"; readonly code: number | null; readonly reason?: string };
 export type { ContextUsage } from "./context-usage.js";
