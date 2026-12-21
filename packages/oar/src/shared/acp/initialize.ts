@@ -1,3 +1,4 @@
+// BYOK change: Allow an ACP profile to opt out of advertising clientCapabilities.terminal (Apache-2.0).
 /* oxlint-disable typescript/promise-function-async -- SDK request callbacks return the native promise. */
 import { methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import type { SessionOptions } from "../../contracts/session.js";
@@ -6,7 +7,7 @@ import type { AcpOpenObserver, AcpSessionProfile } from "./profile.js";
 import { openDeadline, type OpenSteps } from "./open-steps.js";
 import type { AcpProcess } from "./process.js";
 
-export type AcpInitializeProfile = Pick<AcpSessionProfile, "initializeMeta" | "clientCapabilitiesMeta" | "initializeTimeoutMs" | "requestTimeoutMs" | "selectAuthMethod">;
+export type AcpInitializeProfile = Pick<AcpSessionProfile, "initializeMeta" | "clientCapabilitiesMeta" | "initializeTimeoutMs" | "requestTimeoutMs" | "selectAuthMethod" | "terminalCapability">;
 export interface AcpInitializeBudget { readonly timeoutMs: number }
 
 export async function initializeAcpConnection(
@@ -28,7 +29,8 @@ export async function initializeAcpConnection(
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
-        terminal: true,
+        // BYOK change: profiles that do not host terminals opt out of advertising terminal support.
+        terminal: profile.terminalCapability !== false,
         ...(capabilitiesMeta === undefined ? {} : { _meta: capabilitiesMeta }),
       },
       clientInfo: { name: "oar", version: "0.0.0" },

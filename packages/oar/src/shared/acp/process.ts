@@ -1,3 +1,4 @@
+// BYOK change: Route ACP child processes through the fail-closed BYOK host seam with acknowledged writes (Apache-2.0).
 import {
   ndJsonStream,
   RequestError,
@@ -6,7 +7,7 @@ import {
   type SendRequestOptions,
   type AnyMessage,
 } from "@agentclientprotocol/sdk";
-import { Readable, Writable } from "node:stream";
+import { currentByokHost } from "../byok-host.js";
 import { spawnLineProcess } from "../executable/index.js";
 import type { CancellationObservation } from "../executable/process-cancellation.js";
 import type { ProcessDiagnostics } from "../executable/diagnostics.js";
@@ -68,6 +69,8 @@ export interface AcpProcess {
   readonly exitError?: () => AcpError | undefined;
   readonly redact?: (text: string) => string;
   kill(): void;
+  /** BYOK change: synchronous descendant capture on the owned process before native cancel. */
+  observeDescendants(): void;
   /** Only immediately before stopping: memoizes capture before native cancel/close can orphan tools. */
   prepareShutdown(): Promise<void>;
   /** Record the actual native stop attempt, immediately before sending cancel/close. */
@@ -137,20 +140,52 @@ export async function withAcpDeadline<Response>(
   }
 }
 
-/** Spawn a stdio ACP agent and let the official SDK own the wire protocol. */
+/** Spawn a stdio ACP agent through the BYOK host seam and let the official SDK own the wire protocol. */
 export function startAcpProcess(
   command: string,
   args: readonly string[],
   app: ClientApp,
   options: AcpProcessOptions = {},
 ): AcpProcess {
-  const child = spawnLineProcess(command, args, { ...options, killTree: true });
-  // Node and TypeScript model the same WHATWG byte streams with incompatible
-  // generic constraints.
-  // oxlint-disable-next-line typescript/consistent-type-assertions, typescript/no-unsafe-type-assertion -- Native WHATWG stream expected by the SDK.
-  const output = Writable.toWeb(child.stdin) as Parameters<typeof ndJsonStream>[0];
-  // oxlint-disable-next-line typescript/consistent-type-assertions, typescript/no-unsafe-type-assertion -- Native WHATWG stream expected by the SDK.
-  const input = Readable.toWeb(child.stdout) as Parameters<typeof ndJsonStream>[1];
+  const redact = options.redact ?? currentByokHost()?.redact;
+  const child = spawnLineProcess(command, args, {
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+    killTree: true,
+  });
+  // The owned process splits stdout into bounded lines; re-emit each line to ndJsonStream
+  // and write encoded messages through writeAcknowledged when the host provides it.
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let reading = true;
+  const input = new ReadableStream<Uint8Array>({
+    start(controller) {
+      child.onLine((line) => {
+        if (reading) {
+          controller.enqueue(encoder.encode(`${line}\n`));
+        }
+      });
+      child.onExit(() => {
+        if (reading) {
+          reading = false;
+          controller.close();
+        }
+      });
+    },
+    cancel() {
+      reading = false;
+    },
+  });
+  const output = new WritableStream<Uint8Array>({
+    write(chunk) {
+      const text = decoder.decode(chunk);
+      if (child.writeAcknowledged !== undefined) {
+        return child.writeAcknowledged(text);
+      }
+      child.write(text);
+      return Promise.resolve();
+    },
+  });
   const nativeStream = ndJsonStream(output, drainingAcpInput(input));
   const incoming = options.incoming;
   const writer = options.outgoing === undefined ? undefined : nativeStream.writable.getWriter();
@@ -182,40 +217,26 @@ export function startAcpProcess(
   connection.signal.addEventListener("abort", disconnected, { once: true });
   if (connection.signal.aborted) { disconnected(); }
   let ended = false;
-  let plannedStop = false;
-  let exitError: AcpError | undefined = undefined;
   let exitCode: number | null = null;
   child.onExit((code) => {
     ended = true;
     exitCode = code;
-    if (options.sessionExit !== undefined && !plannedStop && (options.sessionExit !== "isolated" || !child.stopping())) {
-      const diagnostic = child.diagnostics();
-      if (options.sessionExit === "isolated") {
-        exitError = acpProcessExitedError(code, diagnostic, options.redact);
-      } else {
-        options.sessionExit(diagnostic);
-        exitError = acpProcessExitedError(code, { exitCode: code, signal: diagnostic.signal, stderr: "" });
-      }
-    }
-    connection.close(exitError ?? acpProcessExitedError(code));
-    // Final cleanup is complete. An unobserved descendant may still hold the
-    // pipe, but must not keep the cancelled raw-byte drain or the host alive.
-    child.stdout.destroy();
+    connection.close(acpProcessExitedError(code));
   });
   return {
     ...(child.pid === undefined ? {} : { pid: child.pid }),
     connection,
     ...(session === undefined ? {} : { holdPromptResponse: session.hold }),
-    ...(options.redact === undefined ? {} : { redact: options.redact }),
+    ...(redact === undefined ? {} : { redact }),
     spawned: child.spawned,
     exited: child.exited,
-    exitError: () => exitError,
     get closed() {
       return ended || connection.signal.aborted;
     },
     get exitCode() {
       return exitCode;
     },
+    observeDescendants: () => { child.observeDescendants?.(); },
     kill() {
       if (!ended) {
         connection.close(acpProcessExitedError(null));
@@ -223,7 +244,7 @@ export function startAcpProcess(
       }
     },
     prepareShutdown: async () => { await child.prepareShutdown(); },
-    markNativeStop: () => { plannedStop = true; child.markNativeStop(); },
+    markNativeStop: () => { child.markNativeStop(); },
     observeCancellation: async () => { const observation = await child.observeCancellation(); return observation; },
     resources: child.resources,
     diagnostics: () => child.diagnostics(),

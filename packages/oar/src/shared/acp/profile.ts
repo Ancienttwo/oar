@@ -70,6 +70,8 @@ export interface AcpSessionProfile extends AcpDerivedSessionHooks, AcpSteerReque
   readonly abortTimeoutMs?: number;
   /** Compatibility for agents that put a fully quoted shell line in `command`. */
   readonly terminalShellCommand?: boolean;
+  /** BYOK change: profiles that do not host terminals opt out of advertising `clientCapabilities.terminal`. */
+  readonly terminalCapability?: boolean;
   /**
    * Vendor notifications to record verbatim (children, tasks, usage).
    * The SDK only routes registered methods: list every known method.
