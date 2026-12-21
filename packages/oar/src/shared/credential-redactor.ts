@@ -1,104 +1,56 @@
+// BYOK change: The SDK owns the redactor. This file adds the host's explicit credentials and the rules for OAR records (Apache-2.0).
 /* oxlint-disable import/prefer-default-export -- Shared named helper. */
-import type { SessionOptions } from "../contracts/session.js";
+import type { RawEvent, SessionOptions } from "../contracts/session.js";
+import {
+  environmentCredentials, sessionCredentialRedactor as sdkCredentialRedactor, type CredentialRedactor,
+} from "../../../src/runtime/credential-redactor.js";
 import { environmentValue } from "./environment.js";
-import { redactText } from "./redact-text.js";
+import { currentByokHost } from "./byok-host.js";
+import type { RedactionPath } from "./redact-text.js";
 
-const CREDENTIAL_WORDS = new Set(["KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "COOKIE", "PWD"]);
-const AUTH_HEADERS = new Set(["AUTHORIZATION", "PROXY-AUTHORIZATION"]);
-const CREDENTIAL_NAMES = new Set(["PGPASSWORD", "AWS_BEARER_TOKEN_BEDROCK"]);
-const CREDENTIAL_PREFIXES = ["BOTTEGA_KEY_"] as const;
-const CUSTOM_HEADER_NAMES = new Set(["ANTHROPIC_CUSTOM_HEADERS"]);
-const CREDENTIAL_MIN_LENGTH = 8;
-const PATH_VALUE = /^(?:\/|~\/|[a-z]:\\)/iu;
-
-function credentialValue(value: string | null | undefined): value is string {
-  return typeof value === "string" && value.length >= CREDENTIAL_MIN_LENGTH && !PATH_VALUE.test(value);
-}
-
-function authSchemeToken(value: string): string | undefined {
-  return /^\s*\S+\s+(.+?)\s*$/u.exec(value)?.[1];
-}
-
-function isCredentialEnvName(upper: string): boolean {
-  return CREDENTIAL_WORDS.has(upper.split("_").at(-1) ?? "")
-    || CREDENTIAL_NAMES.has(upper)
-    || CREDENTIAL_PREFIXES.some((prefix) => upper.startsWith(prefix) && upper.length > prefix.length);
-}
-
-/** Parse newline-separated `Name: Value` header lists (such as `ANTHROPIC_CUSTOM_HEADERS`). */
-function addCustomHeaders(raw: string | null | undefined, add: (value: string | null | undefined) => void): void {
-  if (typeof raw !== "string") { return; }
-  add(raw);
-  for (const line of raw.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (trimmed !== "") {
-      add(trimmed);
-      const separator = trimmed.indexOf(":");
-      if (separator > 0) {
-        const headerName = trimmed.slice(0, separator).trim().toUpperCase();
-        const headerValue = trimmed.slice(separator + 1).trim();
-        add(headerValue);
-        if (AUTH_HEADERS.has(headerName)) { add(authSchemeToken(headerValue)); }
-      }
-    }
-  }
-}
-
-/** A connection string proves its password is a credential, regardless of the env name. */
-function urlCredentials(value: string | null | undefined): readonly string[] {
-  if (typeof value !== "string" || !/^[a-z][a-z\d+.-]*:\/\//iu.test(value) || !URL.canParse(value)) { return []; }
-  const parsed = new URL(value);
-  if (parsed.password === "") { return []; }
-  const passwords = [parsed.password];
-  try { passwords.push(decodeURIComponent(parsed.password)); } catch { /* Malformed percent escapes still leave the encoded password protected. */ }
-  return [value, ...passwords.filter((password) => password.length >= CREDENTIAL_MIN_LENGTH)];
-}
-
-export interface CredentialRedactor {
-  /** Private connection redaction input. Never put these values in records or diagnostics. */
-  values(this: void): readonly string[];
-  add(this: void, value: string | undefined): void;
-  redact(this: void, text: string): string;
-  redactValue<T>(this: void, value: T): T;
-}
+export type { CredentialRedactionTail, CredentialRedactor } from "../../../src/runtime/credential-redactor.js";
 
 /** Explicit session credentials only; runtime-native keys can be added after SDK resolution. */
 export function sessionCredentialRedactor(options: Partial<SessionOptions>): CredentialRedactor {
-  const known = new Set<string>();
-  const add = (value: string | null | undefined): void => { if (credentialValue(value)) { known.add(value); } };
-  const env = (entries: SessionOptions["env"]): void => {
-    for (const [name, value] of Object.entries(entries ?? {})) {
-      const upper = name.toUpperCase();
-      if (CUSTOM_HEADER_NAMES.has(upper)) { addCustomHeaders(value, add); }
-      else if (isCredentialEnvName(upper)) { add(value); }
-      for (const credential of urlCredentials(value)) { known.add(credential); }
-    }
-  };
-  env(options.env);
-  for (const server of options.mcpServers ?? []) {
-    if (!("type" in server)) { env(server.env); continue; }
-    for (const [name, value] of Object.entries(server.headers ?? {})) {
-      const upper = name.toUpperCase();
-      const authorization = AUTH_HEADERS.has(upper);
-      if (authorization || CREDENTIAL_WORDS.has(upper.split("-").at(-1) ?? "")) { add(value); }
-      if (authorization) { add(authSchemeToken(value)); }
-    }
-  }
-  let values = [...known].toSorted((left, right) => right.length - left.length);
-  const redact = (text: string): string => values.reduce((result, value) => result.replaceAll(value, "[redacted]"), text);
-  return {
-    values: () => values,
-    add(value) {
-      if (credentialValue(value) && !known.has(value)) {
-        known.add(value);
-        values = [...known].toSorted((left, right) => right.length - left.length);
-      }
+  const redactor = sdkCredentialRedactor(options);
+  for (const value of currentByokHost()?.explicitCredentials ?? []) { redactor.addExplicit(value); }
+  return redactor;
+}
+
+function eventPath(path: RedactionPath): boolean {
+  return path[0] === "body" && path[1] === "events" && typeof path[2] === "number";
+}
+
+export function isProjectedToolInput(record: RawEvent, path: RedactionPath): boolean {
+  const [,, index, field] = path;
+  if (record.kind !== "frame" || path.length !== 4 || !eventPath(path) || typeof index !== "number" || field !== "input") return false;
+  const kind = record.body.events[index]?.kind;
+  return kind === "tool_call_started" || kind === "tool_call_input";
+}
+
+/** Keep the typed record and event discriminators out of the content traversal. */
+export function redactRuntimeRecord<T extends RawEvent>(
+  record: T, redact: CredentialRedactor["redactValue"], jsonField?: (path: RedactionPath) => boolean,
+  isProtocolString?: (path: RedactionPath, value: string) => boolean,
+  isProtocolKey?: (path: RedactionPath, key: string) => boolean,
+): T {
+  return redact(record, jsonField, {
+    string(path, value) {
+      const [body, field, , eventField, nestedField] = path;
+      return (path.length === 1 && (body === "kind" || body === "direction"))
+        || (path.length === 2 && body === "body" && (field === "kind" || (field === "code" && record.kind === "response")))
+        || (eventPath(path) && ((path.length === 4 && (eventField === "kind"
+          || (eventField === "result" && (value === "ok" || value === "failed"))))
+          || (path.length === 5 && eventField === "outcome" && (nestedField === "kind" || nestedField === "failure"))))
+        || isProtocolString?.(path, value) === true;
     },
-    redact,
-    // Most records contain no credentials. Avoid traversing at all without known
-    // values, and preserve the original object when the scan finds no match.
-    redactValue: (value) => values.length === 0 ? value : redactText(value, redact, (text) => values.some((knownValue) => text.includes(knownValue))),
-  };
+    keys(path, key) {
+      return path.length === 0 || (path.length === 1 && path[0] === "body")
+        || (path.length === 3 && eventPath(path))
+        || (path.length === 4 && eventPath(path) && path[3] === "outcome")
+        || isProtocolKey?.(path, key) === true;
+    },
+  });
 }
 
 /**
@@ -115,12 +67,7 @@ export function readEnvironmentCredential(
 ): string | undefined {
   const value = environmentValue(env, name, platform);
   if (redactor !== undefined) {
-    if (CUSTOM_HEADER_NAMES.has(name.toUpperCase())) {
-      addCustomHeaders(value, (entry) => { if (typeof entry === "string") { redactor.add(entry); } });
-    } else {
-      redactor.add(value);
-    }
-    for (const credential of urlCredentials(value)) { redactor.add(credential); }
+    for (const credential of environmentCredentials(name, value)) { redactor.add(credential); }
   }
   return value;
 }
