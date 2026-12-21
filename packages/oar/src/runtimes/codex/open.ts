@@ -1,5 +1,7 @@
+// BYOK change: Modified from OAR v0.156.0 for explicit native interaction approval policy, sanitized errors, and UnsupportedOptionError effort readback (Apache-2.0).
 /* oxlint-disable eslint/max-lines -- The open-request and reply read-back policy share one module. */
 import { sessionCredentialRedactor } from "../../shared/credential-redactor.js";
+import { UnsupportedOptionError } from "../../contracts/errors.js";
 import { ModelConfirmationError } from "../../contracts/model-confirmation-error.js";
 import path from "node:path";
 import { resolvedAdditionalDirectories } from "../../shared/additional-directories.js";
@@ -41,7 +43,7 @@ export function codexMcpServersConfig(servers: readonly McpServer[]): JsonRecord
   checkMcpServerNames(servers);
   const invalid = servers.find((server) => !CODEX_MCP_SERVER_NAME.test(server.name));
   if (invalid !== undefined) {
-    throw new Error(`codex starts no MCP server named ${JSON.stringify(invalid.name)}: its names match ${CODEX_MCP_SERVER_NAME.source}`);
+    throw new Error(`codex MCP server names must match ${CODEX_MCP_SERVER_NAME.source}`);
   }
   return Object.fromEntries(servers.map((server) => [server.name, isHttpMcpServer(server)
     ? { url: server.url, ...(server.headers === undefined ? {} : { http_headers: server.headers }), enabled: true,
@@ -67,7 +69,7 @@ function workspaceRoots(options: SessionOptions): string[] | null {
  * codex reports for this session goes.
  */
 export function codexThreadOpen(
-  options: SessionOptions,
+  options: SessionOptions & { readonly approvalPolicy?: "never" | "on-request" },
   sandboxMode: string = codexLaunchSandboxMode(options),
 ): { readonly method: CodexOpenMethod; readonly params: JsonRecord; readonly redact: (text: string) => string } {
   refuseSessionOptions(codexRefusedSessionOptions, options);
@@ -102,7 +104,8 @@ export function codexThreadOpen(
   const modelParams = options.model === undefined ? {} : { model: options.model };
   const roots = workspaceRoots(options);
   const directoryParams = roots === null ? {} : { runtimeWorkspaceRoots: roots };
-  const approvalParams = codexApprovalParams(options);
+  // BYOK change: caller-owned interaction opt-in takes precedence; otherwise follow upstream approval routing.
+  const approvalParams = options.approvalPolicy !== undefined ? { approvalPolicy: options.approvalPolicy } : codexApprovalParams(options);
   const ephemeralParams = options.ephemeral === true ? { ephemeral: true } : {};
   const resumeSandboxParams = codexResumeSandboxParams(options, sandboxMode);
   if (options.resume === undefined) {
@@ -221,7 +224,8 @@ export function codexOpenReadback(
   method: CodexOpenMethod,
   options: SessionOptions,
   reply: JsonRecord,
-): { readonly events: readonly RuntimeEventBody[]; readonly refusal: string | ModelConfirmationError | null; readonly resumeEffort: string | null } {
+  visibleReply: JsonRecord | null = reply,
+): { readonly events: readonly RuntimeEventBody[]; readonly refusal: string | ModelConfirmationError | UnsupportedOptionError | null; readonly resumeEffort: string | null } {
   const model = typeof reply.model === "string" ? reply.model : null;
   const effort = effortIn(reply);
   const events: RuntimeEventBody[] = [
@@ -238,9 +242,11 @@ export function codexOpenReadback(
   if (options.approvals !== undefined && ("approvalPolicy" in reply || "approvalsReviewer" in reply || "sandbox" in reply)) {
     const sandboxDanger = !codexLaunchArgsOverrideSandbox(options.launchArgs) && asRecord(reply.sandbox)?.type === "dangerFullAccess";
     if (reply.approvalPolicy !== "on-request" || reply.approvalsReviewer !== "user" || sandboxDanger) {
+      const reportedPolicy = visibleReply === null ? "redacted" : reportedReplyValue(visibleReply.approvalPolicy);
+      const reportedReviewer = visibleReply === null ? "redacted" : reportedReplyValue(visibleReply.approvalsReviewer);
       return {
         events,
-        refusal: `codex ${method} did not confirm approvalPolicy on-request with approvalsReviewer user (reported ${reportedReplyValue(reply.approvalPolicy)}/${reportedReplyValue(reply.approvalsReviewer)}${sandboxDanger ? " and sandbox dangerFullAccess" : ""})`,
+        refusal: `codex ${method} did not confirm approvalPolicy on-request with approvalsReviewer user (reported ${reportedPolicy}/${reportedReviewer}${sandboxDanger ? " and sandbox dangerFullAccess" : ""})`,
         resumeEffort: null,
       };
     }
@@ -251,13 +257,15 @@ export function codexOpenReadback(
     return { events, refusal: `codex ${method} did not confirm the requested additionalDirectories in runtimeWorkspaceRoots`, resumeEffort: null };
   }
   if (options.model !== undefined && model !== null && model !== options.model) {
-    return { events, refusal: new ModelConfirmationError(`codex ${method} kept model ${model} although ${options.model} was requested`, { requested: options.model, reported: model }), resumeEffort: null };
+    const reported = typeof visibleReply?.model === "string" ? visibleReply.model : null;
+    const detail = reported === null ? `did not confirm requested model ${options.model}` : `kept model ${reported} although ${options.model} was requested`;
+    return { events, refusal: new ModelConfirmationError(`codex ${method} ${detail}`, { requested: options.model, reported }), resumeEffort: null };
   }
   if (options.serviceTier !== undefined) {
     const reported = codexServiceTier(reply);
     const downgradedToDefault = options.serviceTierFallback === "default" && reported === "default";
     if (reported !== options.serviceTier && !downgradedToDefault) {
-      const actual = reported ?? "unreported";
+      const actual = codexServiceTier(visibleReply) ?? "unreported";
       return { events, refusal: `codex ${method} reports serviceTier ${actual} although ${options.serviceTier} was requested`, resumeEffort: null };
     }
   }
@@ -267,8 +275,8 @@ export function codexOpenReadback(
   if (method !== "thread/start") {
     return { events, refusal: null, resumeEffort: options.effort };
   }
-  const said = "reasoningEffort" in reply ? `kept effort ${effort ?? "none (the model's default)"}` : "reports no reasoningEffort";
-  return { events, refusal: `codex ${method} ${said} although effort ${options.effort} was requested`, resumeEffort: null };
+  const said = visibleReply !== null && "reasoningEffort" in visibleReply ? `kept effort ${effortIn(visibleReply) ?? "none (the model's default)"}` : "reports no reasoningEffort";
+  return { events, refusal: new UnsupportedOptionError("effort", `codex ${method} ${said} although effort ${options.effort} was requested`), resumeEffort: null };
 }
 
 /** How long a resume waits for codex's `thread/settings/updated` after its `thread/settings/update`. */
@@ -278,22 +286,21 @@ export const CODEX_SETTINGS_REPORT_MS = 10_000;
  * Why the resumed thread does not run `requested` after
  * `thread/settings/update {effort}` ([env] 0.155.1: answered `{}`, then
  * `thread/settings/updated` with the thread's settings), or null when codex
- * reports exactly that level. `update` is the RPC's outcome, `settings` the
- * notification's params, or null when none came.
+ * reports exactly that level. `settings` is the notification's params,
+ * or null when none came.
  */
 export function codexResumeEffortRefusal(
   requested: string,
-  update: { readonly error: string } | null,
   settings: JsonRecord | null,
-): string | null {
-  if (update !== null) {
-    return `codex thread/settings/update effort=${requested} failed: ${update.error}`;
-  }
+  settingsVisible = true,
+): Error | null {
   if (settings === null) {
-    return `codex reported no thread/settings/updated within ${String(CODEX_SETTINGS_REPORT_MS)} ms, so effort ${requested} cannot be confirmed`;
+    return new Error(`codex reported no thread/settings/updated within ${String(CODEX_SETTINGS_REPORT_MS)} ms, so effort ${requested} cannot be confirmed`);
   }
   const effort = effortIn(asRecord(settings.threadSettings));
-  return effort === requested ? null : `codex thread/settings/update left effort ${effort ?? "none (the model's default)"} although ${requested} was requested`;
+  if (effort === requested) return null;
+  const detail = settingsVisible ? `left effort ${effort ?? "none (the model's default)"} although ${requested} was requested` : `did not confirm requested effort ${requested}`;
+  return new UnsupportedOptionError("effort", `codex thread/settings/update ${detail}`);
 }
 
 /** Null explicitly means no tier; an absent field is no evidence. */
