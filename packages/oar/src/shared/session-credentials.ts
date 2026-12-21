@@ -3,7 +3,6 @@ import type { AvailableInstallation } from "../contracts/installation.js";
 import type { AdapterSession, Session, SessionOptions, StartSession } from "../contracts/session.js";
 import { sessionCredentialRedactor, type CredentialRedactor } from "./credential-redactor.js";
 import { checkRetainedBytes, checkRetainedRecords } from "./record-retention.js";
-import { sealSession } from "./seal-session.js";
 import { createSessionKernel, type SessionKernel } from "./session-kernel.js";
 
 export interface SessionCredentials extends CredentialRedactor {
@@ -18,15 +17,14 @@ function guard<Args extends unknown[], Result>(method: (...args: Args) => Promis
 }
 
 /** Credentials supplied for this session, plus native keys the adapter resolves. No inherited environment or credential-file scan. */
+// BYOK change: Forward the extended CredentialRedactor surface and return raw guarded AdapterSession without sealSession/observe bloat (Apache-2.0).
 function sessionCredentials(options: SessionOptions, context: SessionOpenContext): SessionCredentials {
-  const { add, redact, redactValue, values } = sessionCredentialRedactor(options);
+  const redactor = sessionCredentialRedactor(options);
+  const { redactValue } = redactor;
   return {
-    add,
-    values,
-    redact,
-    redactValue,
+    ...redactor,
     kernel: (id, extraRedact) => { const kernel = createSessionKernel(id, extraRedact ?? redactValue, options.retainedBytes, options.retainedRecords); kernel.opened(context); return kernel; },
-    seal: (adapter, clean = redactValue) => sealSession({
+    seal: (adapter, clean = redactValue) => ({
       ...adapter,
       ...(adapter.goal === undefined ? {} : { goal: {
         set: guard(adapter.goal.set.bind(adapter.goal), clean),
@@ -48,7 +46,7 @@ function sessionCredentials(options: SessionOptions, context: SessionOpenContext
       ...(adapter.contextBreakdown === undefined ? {} : { contextBreakdown: guard(adapter.contextBreakdown.bind(adapter), clean) }),
       ...(adapter.nativeSessionFile === undefined ? {} : { nativeSessionFile: guard(adapter.nativeSessionFile.bind(adapter), clean) }),
       ...(adapter.resources === undefined ? {} : { resources: guard(adapter.resources.bind(adapter), clean) }),
-    }),
+    }) as unknown as Session,
   };
 }
 

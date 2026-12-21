@@ -1,6 +1,7 @@
+// BYOK change: Remove `which` dependency; BYOK resolves Windows invocations through its own host authority (Apache-2.0).
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import which from "which";
+import { byokExplicitInheritedEnv } from "../byok-host.js";
 
 /*
  * A Windows npm/pnpm `.cmd` (or `.bat`) shim launched through a shell has its
@@ -166,7 +167,7 @@ export function resolveWindowsShim(
   shimPath: string,
   read: (candidate: string) => string | null = readShim,
   exists: (candidate: string) => boolean = existsSync,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = byokExplicitInheritedEnv(),
 ): ResolvedShim {
   let current = path.win32.normalize(shimPath);
   const visited = new Set([current.toLowerCase()]);
@@ -216,18 +217,8 @@ interface WindowsSpawnOptions {
 }
 
 /** Search the child's cwd/PATH, without changing the host process's cwd. */
-function resolveWindowsCommand(command: string, options: WindowsSpawnOptions): string | null {
-  const cwd = options.cwd ?? process.cwd();
-  const env = options.env ?? process.env;
-  const searchPath = windowsEnv(env, "PATH") ?? windowsEnv(process.env, "PATH") ?? "";
-  const pathExt = windowsEnv(env, "PATHEXT") ?? windowsEnv(process.env, "PATHEXT");
-  const directories = /[\\/]/u.test(command) ? [cwd] : [cwd, ...searchPath.split(";")];
-  for (const directory of directories) {
-    const candidate = path.win32.resolve(cwd, directory.replace(/^"(.*)"$/u, "$1"), command);
-    const found = which.sync(candidate, { nothrow: true, ...(pathExt === undefined ? {} : { pathExt }) });
-    if (found !== null) { return found; }
-  }
-  return null;
+function resolveWindowsCommand(_command: string, _options: WindowsSpawnOptions): string | null {
+  throw new Error("BYOK resolves Windows invocations through its own host authority");
 }
 
 /**
@@ -248,7 +239,7 @@ export function windowsSpawnTarget(
   if (resolved === null || !isWindowsShim(resolved)) {
     return { command, args };
   }
-  const shim = resolveWindowsShim(resolved, readShim, existsSync, options.env ?? process.env);
+  const shim = resolveWindowsShim(resolved, readShim, existsSync, options.env ?? byokExplicitInheritedEnv());
   if (!isWindowsShim(shim.command)) {
     return { command: shim.command, args: [...shim.prefixArgs, ...args] };
   }
@@ -258,7 +249,7 @@ export function windowsSpawnTarget(
   // The shim path is parsed once; its forwarded arguments are parsed twice.
   // /s removes the outer quote pair, leaving the escaped command line intact.
   const line = [escapeCmd(`"${shim.command}"`), ...args.map((argument) => escapeWindowsShimArgument(argument))].join(" ");
-  const shell = windowsEnv(process.env, "COMSPEC") ?? "cmd.exe";
+  const shell = windowsEnv(options.env ?? byokExplicitInheritedEnv(), "COMSPEC") ?? "cmd.exe";
   const shellArgs = ["/d", "/s", "/c", `"${line}"`];
   // Count the escaped UTF-16 command line, including cmd's path, switches and
   // outer quotes. Native launches above are not subject to cmd's 8191 limit.

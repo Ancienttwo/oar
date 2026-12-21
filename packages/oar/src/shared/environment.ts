@@ -1,9 +1,11 @@
+// BYOK change: Default inherited environment is empty so OAR never inherits ambient process.env (Apache-2.0).
 import type { SessionOptions } from "../contracts/session.js";
+import { byokExplicitInheritedEnv } from "./byok-host.js";
 
 /** A fresh child environment: strings override, null removes, and the host is untouched. */
 export function sessionEnvironment(
   overlay: SessionOptions["env"],
-  inherited: Readonly<NodeJS.ProcessEnv> = process.env,
+  inherited: Readonly<NodeJS.ProcessEnv> = byokExplicitInheritedEnv(),
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const environment = { ...inherited };
