@@ -1,35 +1,58 @@
+// BYOK change: Modified from OAR bc1b2ac for an injected process, a required explicit environment, a record consumer and session credential redaction without sealSession (Apache-2.0).
 /* oxlint-disable import/max-dependencies -- Native launch, controls, projection and the credential boundary meet here. */
 /* oxlint-disable eslint/require-await -- Session controls return kernel promises directly. */
-import { sessionExitReason } from "../../shared/executable/reported-stderr.js";
-import { resolvedAdditionalDirectories } from "../../shared/additional-directories.js";
-import { readExecutableVersion } from "../../shared/executable/index.js";
-import { dshVersionRefusal } from "./version.js";
 import { randomUUID } from "node:crypto";
+
+// BYOK change: the narrow bridge reads the same declaration as Runtime.sessionCapabilities.
+export const dshSessionCapabilities = () => ({ images: false } as const);
+import type { AvailableInstallation } from "../../contracts/installation.js";
 import { UnsupportedOptionError } from "../../contracts/errors.js";
 import { ResumeCwdError } from "../../contracts/resume-cwd-error.js";
 import { RuntimeFailureError } from "../../contracts/runtime-failure-error.js";
 import { ModelConfirmationError } from "../../contracts/model-confirmation-error.js";
 import { SessionNotFoundError } from "../../contracts/session-not-found-error.js";
-import type { ResponseBody, Session, SessionOptions, StartSession } from "../../contracts/session.js";
+import type { AdapterSession, ControlResult, InputOptions, RawEvent, ResponseBody, SessionOptions } from "../../contracts/session.js";
 import { createAbortFallback } from "../../shared/abort-fallback.js";
-import { appendCleanupFailure, cleanupFailureReason } from "../../shared/executable/process-cleanup.js";
+import { resolvedAdditionalDirectories } from "../../shared/additional-directories.js";
 import { withInputImages, type LoadedImage } from "../../shared/input-images.js";
 import { asRecord, type JsonRecord } from "../../shared/json.js";
-import { sessionFileLocator } from "../../shared/native-session-file.js";
 import { sameDirectory } from "../../shared/same-directory.js";
 import { checkSessionName, refuseSessionOptions } from "../../shared/session-options.js";
-import { withSessionCredentials, type SessionCredentials } from "../../shared/session-credentials.js";
+// BYOK change: Build the session credential redactor directly; upstream withSessionCredentials imports sealSession.
+import { sessionCredentialRedactor, type CredentialRedactor } from "../../shared/credential-redactor.js";
+import { createSessionKernel } from "../../shared/session-kernel.js";
 import { dshCompaction } from "./compaction.js";
-import { DshCommandError, dshControl, isDshExitedError, type DshControl } from "./control.js";
-import { dshEnvironment, launchDsh } from "./launch.js";
+import { DSH_READY_TIMEOUT_MS, DshCommandError, dshControl, isDshExitedError, type DshControl } from "./control.js";
 import { createBackgroundShellJobTracker, isBackgroundShellJob } from "./jobs.js";
-import { dshGoalControl } from "./goal.js";
+import { runWithByokOarHost } from "../../shared/byok-host.js";
+import { launchDsh, type DshLaunch } from "./launch.js";
 import { dshMcpConfigs } from "./mcp.js";
-import { dshAgentOptions, dshDirectoryRefusal, dshMaxTokensRefusal, dshRefusedSessionOptions, dshSessionLogUploadRefusal, dshSupportsNativeSessionFile, type DshAgentOptions } from "./options.js";
-import { dshOpenedFrame, foldDsh, initialDshProjection } from "./projection.js";
+import { dshAgentOptions, dshDirectoryRefusal, dshMaxTokensRefusal, dshRefusedSessionOptions, dshSessionLogUploadRefusal, type DshAgentOptions } from "./options.js";
+import { dshOpenedFrame, foldDsh, initialDshProjection, redactDshRecord } from "./projection.js";
 
 const OPEN_TIMEOUT_MS = 60_000;
 const DISPOSE_TIMEOUT_MS = 8000;
+
+// BYOK change: the caller owns the process and the launch; the environment is required and explicit.
+export type DshSessionOptions = Pick<SessionOptions, "cwd" | "model" | "effort" | "resume" | "mcpServers" | "name" | "disallowedTools" | "systemPrompt" | "appendSystemPrompt" | "additionalDirectories" | "sessionLogUpload" | "retainedBytes"> & { readonly launch: DshLaunch };
+
+// BYOK change: the session always carries steer.
+export interface DshAdapterSession extends AdapterSession {
+  steer(input: string, options?: InputOptions): Promise<ControlResult>;
+}
+
+export interface DshSessionHooks {
+  /** BYOK change: Caller-resolved credentials for redaction before retention and diagnostic delivery. */
+  readonly credentialsForRedaction?: readonly string[];
+  /** The session id, before any record is delivered; a throw fails the open. */
+  readonly onReady?: (sessionId: string) => void;
+  /** BYOK change: Check the root request route before sanitizing it for observers. */
+  readonly onRouteMismatch?: () => void;
+  /** A kernel observer from seq 0. The kernel swallows its errors, so it fails the session itself. */
+  readonly onRecord?: (record: RawEvent) => void;
+  /** BYOK change: the caller's start cancellation; it also ends a wait for another opener's cold profile. */
+  readonly signal?: AbortSignal;
+}
 
 /** Typed opening refusals from native evidence; anything else keeps its own message and native error as cause. */
 function openFailure(error: unknown, sessionId: string, resuming: boolean): unknown {
@@ -57,17 +80,18 @@ function openFailure(error: unknown, sessionId: string, resuming: boolean): unkn
 }
 
 /** Where the runtime already reports its selection, a request it did not take is refused rather than run on another route. */
-function refuseUnappliedRoute(opened: JsonRecord, requested: DshAgentOptions, requestedModel: string | undefined): void {
+function refuseUnappliedRoute(opened: JsonRecord, requested: DshAgentOptions, requestedModel: string | undefined, credentials: CredentialRedactor): void {
   const reported = asRecord(opened.model);
   if (reported === null) { return; }
+  const visible = asRecord(asRecord(credentials.redactValue(opened))?.model) === null ? null : reported;
   if (requestedModel !== undefined && requested.provider !== undefined && (reported.provider !== requested.provider || reported.model !== requested.model)) {
-    throw new ModelConfirmationError(`DSH did not apply model ${requested.provider}/${String(requested.model)}: it reports ${String(reported.provider)}/${String(reported.model)}`, {
-      requested: requestedModel,
-      reported: typeof reported.provider === "string" && typeof reported.model === "string" ? `${reported.provider}/${reported.model}` : null,
-    });
+    const label = typeof visible?.provider === "string" && typeof visible.model === "string" ? `${visible.provider}/${visible.model}` : null;
+    const detail = visible === null ? "" : `: it reports ${String(visible.provider)}/${String(visible.model)}`;
+    throw new ModelConfirmationError(`DSH did not apply model ${requestedModel}${detail}`, { requested: requestedModel, reported: label });
   }
   if (requested.reasoningEffort !== undefined && reported.reasoningEffort !== requested.reasoningEffort) {
-    throw new UnsupportedOptionError("effort", `DSH did not apply effort ${requested.reasoningEffort}: it reports ${String(reported.reasoningEffort)}`);
+    const detail = visible === null ? "" : `: it reports ${String(visible.reasoningEffort)}`;
+    throw new UnsupportedOptionError("effort", `DSH did not apply effort ${requested.reasoningEffort}${detail}`);
   }
 }
 
@@ -93,48 +117,44 @@ function refusalOf(error: unknown): ResponseBody {
   return { kind: "rejected", code: "runtime_refused", reason: error.message, native: error.native };
 }
 
-const inputFields = (text: string, inputId: string | undefined, images: readonly LoadedImage[]): JsonRecord => ({
-  text, ...(inputId === undefined ? {} : { inputId }),
-  ...(images.length === 0 ? {} : { images: images.map(({ data, mediaType }) => ({ data, mediaType })) }),
-});
-
-async function open(command: string, options: SessionOptions, env: NodeJS.ProcessEnv, credentials: SessionCredentials, mcpConfigs: readonly JsonRecord[], supportsSessionFile: boolean): Promise<Session> {
+async function open(command: string, options: DshSessionOptions, hooks: DshSessionHooks, credentials: CredentialRedactor, mcpConfigs: readonly JsonRecord[]): Promise<DshAdapterSession> {
   const sessionId = options.resume ?? randomUUID();
   const agentOptions = dshAgentOptions(options);
-  const kernel = credentials.kernel(sessionId);
+  // BYOK change: the record consumer observes from seq 0: it registers before any frame.
+  const kernel = createSessionKernel(sessionId, record => {
+    const safe = redactDshRecord(record, credentials);
+    if (safe.kind !== "frame") return safe;
+    const body = { ...safe.body, byokRoot: record.sessionId === sessionId && record.agentPath.length === 0 };
+    return { ...safe, body };
+  }, options.retainedBytes);
+  if (hooks.onRecord !== undefined) { kernel.rawEvents(hooks.onRecord); }
+  hooks.onReady?.(sessionId);
   const backgroundJobs = createBackgroundShellJobTracker(sessionId);
   let projection = initialDshProjection(sessionId);
-  const { child, directory, profileLoaded } = await launchDsh(command, options.cwd, env, { disableSessionLogUpload: options.sessionLogUpload === "off" });
+  const { child, profileLoaded } = await runWithByokOarHost(
+    { dshLaunch: { directory: options.launch.directory, patches: options.launch.patches } },
+    () => launchDsh(command, options.launch.directory, options.launch.env, {
+      disableSessionLogUpload: options.sessionLogUpload === "off",
+      // BYOK change: the caller's abort ends the cold-profile wait, still bounded by the bridge ready timeout.
+      signal: hooks.signal === undefined ? AbortSignal.timeout(DSH_READY_TIMEOUT_MS) : AbortSignal.any([hooks.signal, AbortSignal.timeout(DSH_READY_TIMEOUT_MS)]),
+    }),
+  );
   const fallback = createAbortFallback(() => { child.kill(); });
-  let exited = false;
-  let hasSessionFileStat = false;
-  let sessionFilePath: string | undefined = undefined;
-  const rememberSessionFile = (value: unknown): void => {
-    if (typeof value === "string" && value.length > 0) { sessionFilePath = value; }
-  };
   const control = dshControl(child, (message) => {
-    const { state, frame } = foldDsh(projection, message);
+    const { state, frame } = foldDsh(projection, message, credentials);
     projection = state;
-    if (frame.sessionId === undefined && frame.body.events.some((event) => event.kind === "turn_ended")) {
-      fallback.clear();
-      if (hasSessionFileStat && !exited) {
-        void (async (): Promise<void> => {
-          try {
-            const answer = await control.request("sessionFile", { sessionId, flush: false });
-            rememberSessionFile(answer.path);
-          } catch {
-            // Best-effort refresh before unexpected exit; explicit calls still query or report errors.
-          }
-        })();
-      }
+    if (frame.sessionId === undefined && options.model !== undefined && hooks.onRouteMismatch !== undefined
+      && frame.body.events.some(event => event.kind === "model" && event.model !== options.model)) {
+      hooks.onRouteMismatch();
+      return;
     }
     backgroundJobs.observe(frame.body.events, frame.sessionId ?? sessionId);
     kernel.frame(frame.body, frame.sessionId === undefined ? undefined : { sessionId: frame.sessionId });
+    if (frame.sessionId === undefined && frame.body.events.some((event) => event.kind === "turn_ended")) { fallback.clear(); }
   }, credentials.redact, profileLoaded);
-  child.onExit((code, reason) => {
-    exited = true;
+  child.onExit((code) => {
     fallback.clear();
-    kernel.processExited(code, sessionExitReason(child, reason, credentials.redact));
+    kernel.processExited(code);
   });
   const fields = { sessionId, agentOptions: { ...agentOptions },
     ...(options.additionalDirectories === undefined ? {} : { additionalDirectories: options.additionalDirectories }),
@@ -146,129 +166,128 @@ async function open(command: string, options: SessionOptions, env: NodeJS.Proces
   try {
     await control.ready;
     if (mcpConfigs.length > 0) { await control.request("mountMcp", { servers: mcpConfigs }, OPEN_TIMEOUT_MS); }
-    if (options.goals === true) { await control.request("goalConfirm"); }
     if (options.resume === undefined) { opened = await control.request("open", { ...fields, cwd: options.cwd }, OPEN_TIMEOUT_MS); }
     else {
       const route = await savedRoute(control, sessionId, options.cwd);
       opened = await control.request("resume", { ...fields, ...(route === undefined ? {} : { route }) }, OPEN_TIMEOUT_MS);
     }
-    refuseUnappliedRoute(opened, agentOptions, options.model);
+    refuseUnappliedRoute(opened, agentOptions, options.model, credentials);
     if (opened.sessionId !== sessionId) { throw new Error(`DSH opened ${String(opened.sessionId)}, not ${sessionId}`); }
     if (options.name !== undefined) { await control.request("name", { sessionId, name: options.name, resuming: options.resume !== undefined }, OPEN_TIMEOUT_MS); }
   } catch (error) {
     child.kill();
     await child.exited;
-    throw appendCleanupFailure(openFailure(error, sessionId, options.resume !== undefined), cleanupFailureReason(child.diagnostics().cleanup));
+    throw openFailure(error, sessionId, options.resume !== undefined);
   }
   kernel.frame(dshOpenedFrame(opened));
-  hasSessionFileStat = supportsSessionFile && opened.sessionFileStat === true;
-  rememberSessionFile(opened.sessionFile);
-  const nativeSessionFile = hasSessionFileStat ? async (): Promise<string | null> => {
-    if (!exited) {
-      try {
-        const answer = await control.request("sessionFile", { sessionId, flush: true });
-        rememberSessionFile(answer.path);
-      } catch (error) {
-        if (!isDshExitedError(error)) { throw error; }
-      }
-    }
-    return sessionFileLocator(sessionFilePath, credentials.redact)();
-  } : undefined;
+  if (asRecord(opened.methods)?.steer !== true) {
+    child.kill();
+    await child.exited;
+    throw new RuntimeFailureError("invalid_request", "This DSH does not provide steer(), which the SDK declares");
+  }
 
   const capabilities = { queue: { durable: false }, attribution: "nested", images: Array.isArray(opened.imageTypes) && opened.imageTypes.length > 0 } as const;
-  const methods = asRecord(opened.methods) ?? {};
   const inboxMethods = asRecord(opened.inboxMethods) ?? {};
   const jobMethods = asRecord(opened.jobMethods);
   const send = async (method: string, payload: JsonRecord): Promise<ResponseBody> => {
     try { return { kind: "accepted", native: await control.request(method, { sessionId, ...payload }) }; }
     catch (error) { return kernel.unreachable() ?? refusalOf(error); }
   };
+  const inputFields = (text: string, inputId: string | undefined, images: readonly LoadedImage[]): JsonRecord => {
+    for (const { data } of images) { credentials.addImage(data); }
+    return {
+      text, ...(inputId === undefined ? {} : { inputId }),
+      ...(images.length === 0 ? {} : { images: images.map(({ data, mediaType }) => ({ data, mediaType })) }),
+    };
+  };
   let prompting = false;
   const active = (): boolean => projection.sessions[sessionId]?.turnOpen === true;
-
   const compaction = opened.compact === true ? dshCompaction(kernel, control, () => active() || prompting || (projection.sessions[sessionId]?.nextTurn.length ?? 0) > 0) : undefined;
   const compactBusy = { kind: "rejected", code: "busy", reason: "DSH is compacting this session" } as const;
 
-  return credentials.seal({
-    id: sessionId, capabilities, resources: child.resources,
-    ...(nativeSessionFile === undefined ? {} : { nativeSessionFile }),
-    ...(compaction === undefined ? {} : { compact: compaction.compact }),
-    ...(options.goals === true ? { goal: dshGoalControl(kernel, control, sessionId, refusalOf) } : {}),
-    prompt: async (text, inputOptions) => kernel.control({ kind: "prompt", input: text, ...inputOptions }, async () => {
+  // BYOK change: The upstream credentials.seal guard without sealSession: a control's thrown error is redacted.
+  const guard = <Args extends unknown[], Result>(method: (...args: Args) => Promise<Result>, cleanResult = false) =>
+    async (...args: Args): Promise<Result> => {
+      try { const result = await method(...args); return cleanResult ? credentials.redactValue(result) : result; }
+      catch (error) { throw credentials.redactValue(error); }
+    };
+  // BYOK change: no nativeSessionFile; the SDK bridge exposes no native session file locator.
+  const session: DshAdapterSession = {
+    id: sessionId, capabilities,
+    ...(compaction === undefined ? {} : { compact: guard(compaction.compact, true) }),
+    prompt: guard(async (text: string, inputOptions?: InputOptions): Promise<ControlResult> => kernel.control({ kind: "prompt", input: text, ...inputOptions }, async () => {
       if (compaction?.busy() === true) { return compactBusy; }
       if (active() || prompting) { return { kind: "rejected", code: "busy", reason: "busy" }; }
-      return withInputImages(capabilities, inputOptions?.images, async images => {
+      return withInputImages(capabilities, inputOptions?.images, async (images) => {
         prompting = true;
         try { return await send("prompt", inputFields(text, inputOptions?.inputId, images)); }
         finally { prompting = false; }
       });
-    }),
-    // A control the runtime cannot do is an absent member; `dsh/opened` keeps the inventory that says why.
-    ...(methods.steer === true ? {
-      steer: async (text, inputOptions) => kernel.control({ kind: "steer", input: text, ...inputOptions }, async () => {
-        if (compaction?.busy() === true) { return compactBusy; }
-        if (!active() && !prompting) { return { kind: "rejected", code: "no_active_turn", reason: "no active turn" }; }
-        return withInputImages(capabilities, inputOptions?.images, async images => send("steer", inputFields(text, inputOptions?.inputId, images)));
-      }),
-    } : {}),
-    queue: async (text, inputOptions) => kernel.control({ kind: "queue", input: text, ...inputOptions }, async () =>
-      compaction?.busy() === true ? compactBusy : withInputImages(capabilities, inputOptions?.images, async images => send("queue", inputFields(text, inputOptions?.inputId, images)))),
+    })),
+    // BYOK change: steer is required; a dsh without it refuses here, so the SDK's static capability holds.
+    steer: guard(async (text: string, inputOptions?: InputOptions): Promise<ControlResult> => kernel.control({ kind: "steer", input: text, ...inputOptions }, async () => {
+      if (compaction?.busy() === true) { return compactBusy; }
+      if (!active() && !prompting) { return { kind: "rejected", code: "no_active_turn", reason: "no active turn" }; }
+      return withInputImages(capabilities, inputOptions?.images, async (images) => send("steer", inputFields(text, inputOptions?.inputId, images)));
+    })),
+    queue: guard(async (text: string, inputOptions?: InputOptions): Promise<ControlResult> => kernel.control({ kind: "queue", input: text, ...inputOptions }, async () =>
+      compaction?.busy() === true ? compactBusy : withInputImages(capabilities, inputOptions?.images, async (images) => send("queue", inputFields(text, inputOptions?.inputId, images))))),
     ...(inboxMethods.remove === true ? {
-      withdraw: async (inputId) => kernel.control({ kind: "withdraw", inputId }, async () => {
+      withdraw: guard(async (inputId: string): Promise<ControlResult> => kernel.control({ kind: "withdraw", inputId }, async () => {
         const answer = await send("withdraw", { messageId: inputId });
         return answer.kind === "accepted" && asRecord(answer.native)?.removed === false
           ? { kind: "rejected", code: "not_queued", reason: "no held input with this inputId is waiting" } : answer;
-      }),
+      })),
     } : {}),
     ...(jobMethods?.get === true && jobMethods.kill === true && jobMethods.wait === true ? {
-      stopTask: async (taskId) => kernel.control({ kind: "stop_task", taskId }, async () =>
+      stopTask: guard(async (taskId: string): Promise<ControlResult> => kernel.control({ kind: "stop_task", taskId }, async () =>
         (backgroundJobs.has(taskId) || isBackgroundShellJob(kernel.records(), sessionId, taskId)) ? send("stopTask", { taskId })
-          : { kind: "rejected", code: "unsupported", reason: "DSH stops only this session's explicitly backgrounded shell jobs" }),
+          : { kind: "rejected", code: "unsupported", reason: "DSH stops only this session's explicitly backgrounded shell jobs" })),
     } : {}),
-    abort: async () => kernel.control({ kind: "abort" }, async () => {
-      if (compaction?.busy() === true) { return compaction.admitted() ? send("cancelCompaction", {}) : compactBusy; }
+    abort: guard(async (): Promise<ControlResult> => kernel.control({ kind: "abort" }, async () => {
+      const compacting = compaction?.busy() === true;
+      if (compacting && !compaction.admitted()) { return compactBusy; }
+      // BYOK change: a tool the cancel orphans stays known to the SDK process-tree authority. A failed read sends no cancel.
+      try { child.observeDescendants?.(); }
+      catch (error) { return { kind: "rejected", code: "error", reason: error instanceof Error ? error.message : String(error) }; }
+      if (compacting) { return send("cancelCompaction", {}); }
       const disarm = fallback.arm();
       const answer = await send("cancel", {});
       if (answer.kind !== "accepted") { disarm(); }
       return answer;
-    }),
+    })),
     rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
     records: () => kernel.records(), graph: () => kernel.graph(),
-    dispose: async () => {
-      await kernel.dispose(async () => {
-        // Native disposal records its own turn end and flushes the log; the
-        // process owner then bounds shutdown and removes anything left.
-        try {
-          const disposed = await control.request("dispose", {}, DISPOSE_TIMEOUT_MS);
-          rememberSessionFile(asRecord(disposed.sessionFiles)?.[sessionId]);
-        }
-        catch (error) {
-          kernel.frame({ type: "dsh/dispose-failed", native: error instanceof DshCommandError ? error.native : { message: String(error) }, events: [] });
-        }
-        child.kill();
-        await child.exited;
-        directory.remove();
-      }, () => { directory.remove(); });
-    },
-  });
+    dispose: guard(() => kernel.dispose(async () => {
+      // Native disposal records its own turn end and flushes the log; the
+      // process owner then bounds shutdown and removes anything left.
+      try { await control.request("dispose", {}, DISPOSE_TIMEOUT_MS); }
+      catch (error) {
+        kernel.frame({ type: "dsh/dispose-failed", native: error instanceof DshCommandError ? error.native : { message: String(error) }, events: [] });
+      }
+      child.kill();
+      await child.exited;
+    })),
+  };
+  return session;
 }
 
-/** One owned DSH process per session, reached through a private bridge plugin. */
-export const dshSession: StartSession = withSessionCredentials(async (installation, options, credentials) => {
-  refuseSessionOptions(dshRefusedSessionOptions, options);
-  checkSessionName(options);
-  // Checked before spawning anything: both refusals name what they refuse.
-  dshAgentOptions(options);
-  const mcpConfigs = dshMcpConfigs(options.mcpServers, options.cwd);
-  if (installation.via !== "executable") { throw new Error("DSH requires its executable installation"); }
-  const env = dshEnvironment(options.env);
-  // A floor refusal names the real version, before anything starts.
-  const version = installation.version ?? await readExecutableVersion(installation.command, 15_000, undefined, env);
-  refuseSessionOptions(dshSessionLogUploadRefusal(version), options);
-  refuseSessionOptions(dshMaxTokensRefusal(version), options);
-  const refusal = dshVersionRefusal(version);
-  if (refusal !== null) { throw new RuntimeFailureError("invalid_request", refusal); }
-  refuseSessionOptions(dshDirectoryRefusal(version), options);
-  const directories = resolvedAdditionalDirectories(options);
-  return open(installation.command, directories.length === 0 ? options : { ...options, additionalDirectories: directories }, env, credentials, mcpConfigs, dshSupportsNativeSessionFile(version) === true);
-});
+/** One owned DSH process per session, reached through a private bridge plugin over shared/byok-host.ts. */
+export async function dshSession(installation: AvailableInstallation, options: DshSessionOptions, hooks: DshSessionHooks = {}): Promise<DshAdapterSession> {
+  // BYOK change: Upstream withSessionCredentials without sealSession, over the caller's explicit environment.
+  const credentials = sessionCredentialRedactor({ ...options, env: options.launch.env });
+  for (const value of hooks.credentialsForRedaction ?? []) { credentials.addExplicit(value); }
+  try {
+    refuseSessionOptions(dshRefusedSessionOptions, options);
+    checkSessionName(options);
+    // Checked before spawning anything: both refusals name what they refuse.
+    dshAgentOptions(options);
+    const mcpConfigs = dshMcpConfigs(options.mcpServers, options.cwd);
+    if (installation.via !== "executable") { throw new Error("DSH requires its executable installation"); }
+    refuseSessionOptions(dshSessionLogUploadRefusal(installation.version), options);
+    refuseSessionOptions(dshMaxTokensRefusal(installation.version), options);
+    refuseSessionOptions(dshDirectoryRefusal(installation.version), options);
+    const directories = resolvedAdditionalDirectories(options);
+    return await open(installation.command, directories.length === 0 ? options : { ...options, additionalDirectories: directories }, hooks, credentials, mcpConfigs);
+  } catch (error) { throw credentials.redactValue(error); }
+}

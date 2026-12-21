@@ -1,4 +1,5 @@
-import { reportedStderr, reportedProcessFailure } from "../../shared/executable/reported-stderr.js";
+// BYOK change: Use bounded owned-process exitError diagnostics for DSH bridge errors (Apache-2.0).
+import { reportedStderr } from "../../shared/executable/reported-stderr.js";
 import type { LineProcess } from "../../shared/executable/index.js";
 import { asRecord, parseJson, type JsonRecord } from "../../shared/json.js";
 import { DSH_BRIDGE_PROTOCOL } from "./bridge.js";
@@ -44,7 +45,7 @@ export interface DshControl {
  * order, a line that is not an object included, so nothing the process said is lost.
  */
 export function dshControl(child: LineProcess, receive: (message: JsonRecord) => void, redact?: (text: string) => string, profileLoaded?: () => void): DshControl {
-  const stderr = (): string => reportedStderr(child.diagnostics(), redact);
+  const stderr = (): string => reportedStderr({ stderr: child.exitError?.().message ?? "" }, redact);
   let sequence = 0;
   let ended = false;
   const pending = new Map<string, { resolve(value: JsonRecord): void; reject(error: Error): void; timer: NodeJS.Timeout | undefined }>();
@@ -78,10 +79,10 @@ export function dshControl(child: LineProcess, receive: (message: JsonRecord) =>
       rejectReady(new DshCommandError(asRecord(message.error) ?? {}, textOf(message.code), textOf(message.capability)));
     }
   });
-  child.onExit(() => {
+  child.onExit((code) => {
     ended = true;
     clearTimeout(readyTimer);
-    const failure = dshExitedError(reportedProcessFailure("DSH exited", child.diagnostics(), redact).message);
+    const failure = dshExitedError(`DSH exited (${String(code)}): ${stderr()}`);
     rejectReady(failure);
     for (const waiter of pending.values()) {
       clearTimeout(waiter.timer);
