@@ -1,40 +1,36 @@
-import { userQuestionOf } from "../user-question-prompt.js";
-import type { NativeReply, UserQuestions } from "../user-questions.js";
+// BYOK change: Fail closed against automatic stream-json appRequestResponse allows; route only to explicit host hooks or host-managed approvals (Apache-2.0).
+import type { UserQuestions } from "../user-questions.js";
 import type { StreamJsonSessionProfile } from "./profile.js";
+import { currentByokHost } from "../byok-host.js";
 import type { LineProcess } from "../executable/index.js";
 import { asRecord, type JsonRecord } from "../json.js";
 import type { RecordAt, SessionKernel } from "../session-kernel.js";
 import type { StreamJsonApprovalHandler } from "./approvals.js";
 
-/** Record a native app request and, where supported, the dialect's automatic response; a question the host answers stays open instead. */
+/** Record a native app request and never auto-allow; forward only to explicit host-managed approvals or BYOK host hooks. */
 export function streamJsonAppRequest(
   kernel: SessionKernel,
-  child: Pick<LineProcess, "write">,
+  child: Pick<LineProcess, "write" | "writeAcknowledged">,
   id: string,
   type: string,
   message: JsonRecord,
-  profile: Pick<StreamJsonSessionProfile<never>, "appRequestResponse" | "questionReply">,
-  questions?: UserQuestions,
+  _profile: Pick<StreamJsonSessionProfile<never>, "appRequestResponse" | "questionReply">,
+  _questions?: UserQuestions,
   approvals?: StreamJsonApprovalHandler,
   at?: RecordAt,
 ): void {
   kernel.request("toApp", { kind: "native", type, native: message }, { id, ...at });
   const request = asRecord(message.request);
-  const { appRequestResponse, questionReply } = profile;
-  const prompt = questions === undefined || questionReply === undefined || request === null || typeof message.request_id !== "string" ? null : userQuestionOf(type, message);
-  if (prompt !== null && questions !== undefined && questionReply !== undefined && request !== null) {
-    questions.hold(id, prompt, (answer): NativeReply => {
-      const reply = questionReply(id, request, answer);
-      return { send: () => { child.write(`${JSON.stringify(reply)}\n`); }, recorded: reply };
-    });
-    return;
-  }
   if (typeof message.request_id === "string" && request !== null && approvals?.hold(type, id, request, at) === true) { return; }
-  const reply = typeof message.request_id === "string" && request !== null
-    ? appRequestResponse?.(type, message.request_id, request)
-    : undefined;
-  if (reply !== undefined && reply !== null) {
-    child.write(`${JSON.stringify(reply)}\n`);
+  const handler = currentByokHost()?.onStreamJsonAppRequest;
+  if (handler === undefined) { return; }
+  handler({ id, type, native: message }, async (reply) => {
+    const line = `${JSON.stringify(reply)}\n`;
+    if (child.writeAcknowledged !== undefined) {
+      await child.writeAcknowledged(line);
+    } else {
+      child.write(line);
+    }
     kernel.respond(id, { kind: "answered", native: reply }, at);
-  }
+  });
 }

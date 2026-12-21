@@ -1,3 +1,4 @@
+// BYOK change: Reset root tool-use attribution entry when a remembered id is reused and preserve root abortRequested across child results (Apache-2.0).
 import type { FrameBody, ResponseBody } from "../../contracts/session.js";
 import { asRecord, type JsonRecord } from "../json.js";
 import { streamJsonDuplicateInput, streamJsonInitialized, streamJsonInputLifecycle } from "./input-lifecycle.js";
@@ -36,15 +37,15 @@ function rememberToolUses<S extends StreamJsonProjectionState>(state: S, message
   // A root agent's tool_use needs no entry: `attributionOf` reads a missing id
   // as the root path []. Remembering every root id copied an ever-growing Map
   // on each tool_use of a long session (#208); only sub-agent calls are kept.
-  if (agentPath.length === 0) {
-    return state;
-  }
+  // BYOK change: a root tool use that reuses a remembered id resets that entry
+  // to the root path [], so its agents are not attributed to the old ancestors.
+  const root = agentPath.length === 0;
   // A tool_use reported again from the same agent (the partial block start,
   // then the complete assistant message) keeps the state object as it is.
   const ids = (partial === null ? contentBlocks(message) : [partial])
     .filter((block) => block.type === "tool_use" && typeof block.id === "string")
     .map((block) => String(block.id))
-    .filter((id) => !samePath(state.agents.get(id), agentPath));
+    .filter((id) => root ? (state.agents.get(id)?.length ?? 0) > 0 : !samePath(state.agents.get(id), agentPath));
   if (ids.length === 0) {
     return state;
   }
@@ -120,8 +121,8 @@ export function foldStreamJsonStdout<S extends StreamJsonProjectionState>(
       return event({ events: [...result.before, { kind: "turn_ended", outcome: result.outcome, ...(result.forkAnchor === undefined ? {} : { forkAnchor: result.forkAnchor }), ...(typeof message.user_message_uuid === "string" ? { inputId: message.user_message_uuid } : {}),
         ...(Array.isArray(message.user_message_uuids) && message.user_message_uuids.every((id) => typeof id === "string") ? { inputIds: message.user_message_uuids } : {}) }] }, {
         ...withCompactingAgent(result.state, agentPath, false),
-        ...(agentPath.length === 0 ? { turnActive: false, nativeTurnActive: false, unclaimedInit: false, ...(state.pendingInputId === null ? { promptInputId: null } : {}) } : {}),
-        abortRequested: false,
+        // BYOK change: a child result must not consume the root interrupt marker.
+        ...(agentPath.length === 0 ? { turnActive: false, nativeTurnActive: false, unclaimedInit: false, abortRequested: false, ...(state.pendingInputId === null ? { promptInputId: null } : {}) } : {}),
       });
     }
     case "system": {
